@@ -1,0 +1,1 @@
+- **mise tasks in place of just.** Every recipe is a mise file task under `mise-tasks/`, and the scripts it wrapped are folded into them; `mise tasks` lists them and `mise run <task>` runs them.
