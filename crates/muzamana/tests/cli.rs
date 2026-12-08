@@ -1051,7 +1051,11 @@ fn shares_and_gets_a_public_torrent() {
     run(mza(t.path()).args(["get", "--no-dht", magnet]).arg(&out));
     fs::remove_file(src.join("link")).unwrap();
     fs::remove_dir(src.join("empty")).unwrap();
-    fs::set_permissions(src.join("sub/mid.bin"), fs::Permissions::from_mode(0o644)).unwrap();
+    let fresh = t.path().join("fresh");
+    fs::write(&fresh, "").unwrap();
+    let umask_mode = fs::metadata(&fresh).unwrap().mode() & 0o777;
+    fs::remove_file(&fresh).unwrap();
+    fs::set_permissions(src.join("sub/mid.bin"), fs::Permissions::from_mode(umask_mode)).unwrap();
     same(&src, &out.join("src"));
 
     let again = t.path().join("again");
