@@ -1,0 +1,1 @@
+- **The README's measured speed is redone for 0.3.0.** Ten interleaved runs against 0.0.9 and plain TCP on the same path: the same best time, a few percent off TCP, with half the 0.3.0 runs about a second slower.

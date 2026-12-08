@@ -157,23 +157,15 @@ mza ls box:backup      # list a directory, here or on a host
 
 ## Measured speed
 
-1 GB of random data between two Linux hosts joined by Tailscale on a direct path (16 ms round trip), one connection (`mza share` on one host, `mza get --peer` on the other, no TLS), with runs of each kind interleaved:
+1 GB of random data between two Linux hosts joined by Tailscale on a direct path (15 ms round trip), one connection (`mza share` on one host, `mza get --peer` on the other, no TLS), ten runs of each kind interleaved, on 8 December 2026:
 
 | Transfer | Time |
 | --- | --- |
-| Plain TCP, one stream (`nc`) | 9.6 to 10.1 s (about 100 MB/s) |
-| mza 0.0.7 | 10.2 s |
-| mza 0.0.8 | 10.0 to 10.1 s |
+| Plain TCP, one stream (`nc`) | 9.12 to 9.13 s (about 110 MB/s) |
+| mza 0.0.9 | 9.4 to 10.8 s, mean 9.9 s |
+| mza 0.3.0 | 9.4 to 11.4 s, mean 10.4 s |
 
-A later session on the same path, comparing 0.0.8 with the request queue sizing described below (0.0.9), interleaved:
-
-| Transfer | Time |
-| --- | --- |
-| Plain TCP, one stream (`nc`) | 11.1 s |
-| mza 0.0.8 | 10.0 to 11.3 s |
-| mza 0.0.9 | 9.7 to 10.1 s |
-
-mza fills this link with a single connection. An earlier run on the same path took 18.6 s; it could not be reproduced and was most likely the link at the time, which is why a measurement here is always set against plain TCP on the same path in the same session.
+At its best mza fills this link with a single connection, within a few percent of plain TCP. Five of the ten 0.3.0 runs took 11.0 to 11.4 s and the rest 9.4 to 10.1 s; 0.0.9 spread more evenly. Earlier sessions on the same path saw a run take 18.6 s that could not be reproduced, which is why a measurement here is always set against plain TCP on the same path in the same session.
 
 A connection keeps at least three seconds of its smoothed rate in requests (at least 64), as earlier versions did. That rate takes a second to time, so from its first round trip a connection also measures its delivery rate and shortest round trip, and keeps four times their product plus 16 requests when that is more. The queue therefore grows each round trip from the start of a connection rather than waiting for the first rate estimate, and covers round trips too long for three seconds of rate. Through a relay adding 50 ms each way, a connection carries 37 MB in its first second, against 8 MB before.
 
