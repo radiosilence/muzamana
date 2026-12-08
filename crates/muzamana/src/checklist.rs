@@ -222,17 +222,25 @@ fn rows(height: usize) -> usize {
     height.saturating_sub(5).max(1)
 }
 
-/// `s` in at most `width` columns, cut from the middle so that the start
-/// of the path and the file's extension both stay.
-fn shorten(s: &str, width: usize) -> String {
-    if s.width() <= width {
-        return s.to_owned();
+/// `path` in at most `width` columns. Its directory, the same for most
+/// rows, goes first, then the end of the name, which in a torrent is
+/// mostly release tags; the extension stays.
+fn shorten(path: &str, width: usize) -> String {
+    if path.width() <= width {
+        return path.to_owned();
     }
-    let tail_width = width / 2;
-    let head = crate::ui::fit(s, width.saturating_sub(1 + tail_width));
+    let (dir, name) = match path.rsplit_once('/') {
+        Some((_, name)) => ("…/", name),
+        None => ("", path),
+    };
+    let width = width.saturating_sub(dir.width());
+    if name.width() <= width {
+        return format!("{dir}{name}");
+    }
+    let tail_width = 8.min(width / 3);
     let mut tail = Vec::new();
     let mut w = 0;
-    for c in s.chars().rev() {
+    for c in name.chars().rev() {
         w += c.width().unwrap_or(0);
         if w > tail_width {
             break;
@@ -240,7 +248,8 @@ fn shorten(s: &str, width: usize) -> String {
         tail.push(c);
     }
     let tail: String = tail.into_iter().rev().collect();
-    format!("{head}…{tail}")
+    let head = crate::ui::fit(name, width.saturating_sub(1 + tail.width()));
+    format!("{dir}{head}…{tail}")
 }
 
 /// `s` with control characters, which a torrent's names may carry, shown
@@ -434,11 +443,12 @@ mod tests {
     }
 
     #[test]
-    fn long_names_lose_their_middle() {
-        let name = "Show/Person_of_Interest_S03E01_x265_1080p_BluRay.mkv";
-        let short = shorten(name, 30);
-        assert_eq!(short.width(), 30);
-        assert!(short.starts_with("Show/Person") && short.ends_with("BluRay.mkv") && short.contains('…'));
-        assert_eq!(shorten("a.mkv", 30), "a.mkv");
+    fn long_names_lose_their_directory_then_their_end() {
+        let path = "Show/Person_of_Interest_S03E01_x265_1080p_BluRay.mkv";
+        assert_eq!(shorten(path, 60), path);
+        assert_eq!(shorten(path, 50), "…/Person_of_Interest_S03E01_x265_1080p_BluRay.mkv");
+        let short = shorten(path, 32);
+        assert_eq!(short.width(), 32);
+        assert_eq!(short, "…/Person_of_Interest_S0…uRay.mkv");
     }
 }
