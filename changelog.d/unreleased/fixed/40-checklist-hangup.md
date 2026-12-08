@@ -1,0 +1,1 @@
+- **A `--pick` checklist whose terminal closes ends the copy.** If the terminal hung up just after the checklist last looked for input, mza could spin on the closed terminal for ever, using a whole core; the checklist now reads its keys itself and stops at the first failed read.

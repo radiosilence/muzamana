@@ -1,1 +1,0 @@
-- **The terminal hang-up test runs in a test binary of its own.** Another test thread spawning a process could inherit its pty and keep the terminal open, so the test failed intermittently in full runs.
