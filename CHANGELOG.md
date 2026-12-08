@@ -4,6 +4,7 @@
 
 ### Changed
 
+- **Copies start sending before the whole source is hashed.** The files to send go in batches, each its own torrent: the first of 256 MiB, each later one twice the last up to 8 GiB, with the next batch hashed while the last is sent. Data now moves within seconds of the scan, and a copy from a slow disk takes about as long as hashing it rather than hashing and then sending it. Progress, `--delete` and retries cover the whole copy; `--json` gains a `batch` event and a `batch` field on progress and hashing events. The control protocol is now `mza/6`.
 - **A cleaner `--pick` checklist.** Ticks show as filled and hollow dots, the cursor as a coloured bar, directories dimmed beside the file name, and sizes in a right-hand column. A name too long for the terminal loses its directory first, then the release tags before its last few characters, so the title, episode and extension stay. The list redraws in place instead of clearing the screen on every key, and fits terminals down to 20 columns.
 
 ### Fixed
