@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.0
+
+### Changed
+
+- **A cleaner `--pick` checklist.** Ticks show as filled and hollow dots, the cursor as a coloured bar, directories dimmed beside the file name, and sizes in a right-hand column. A name too long for the terminal loses its directory first, then the release tags before its last few characters, so the title, episode and extension stay. The list redraws in place instead of clearing the screen on every key, and fits terminals down to 20 columns.
+
+### Fixed
+
+- **A `--pick` checklist whose terminal closes ends the copy.** If the terminal hung up just after the checklist last looked for input, mza could spin on the closed terminal for ever, using a whole core; the checklist now reads its keys itself and stops at the first failed read.
+
+### Internal
+
+- **mise tasks in place of just.** Every recipe is a mise file task under `mise-tasks/`, and the scripts it wrapped are folded into them; `mise tasks` lists them and `mise run <task>` runs them.
+- **Shared release tasks.** `changelog`, `release` and a new `unreleased` (what is waiting to be released; exit 1 when nothing is) come from radiosilence/repo-tools at a pinned commit, in place of copies that had drifted.
+- **Shared tasks from repo-tools' main.** `changelog`, `unreleased`, `release`, `fmt`, `audit` and `setup:hooks` come from radiosilence/repo-tools as a whole directory, so new shared tasks arrive without a change here; a task of the same name here still wins.
+- **The terminal hang-up test runs in a test binary of its own.**
+
 ## 0.2.1
 
 ### Internal
