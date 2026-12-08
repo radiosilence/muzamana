@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use muzamana_torrent::{Info, InfoHash};
-use sha1::{Digest, Sha1};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -529,7 +528,7 @@ impl TorrentShared {
                 }
                 // Trailing padding never travels and reads as zeros.
                 buf.resize((range.end - range.start) as usize, 0);
-                if <[u8; 20]>::from(Sha1::digest(&buf)) != info.pieces[piece as usize] {
+                if muzamana_torrent::sha1(&buf) != info.pieces[piece as usize] {
                     return Ok(false);
                 }
                 storage.write(range.start, &buf).map(|()| true)

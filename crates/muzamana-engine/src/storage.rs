@@ -6,7 +6,6 @@ use std::sync::{Arc, RwLock};
 
 use muzamana_backend::{Backend, HandleCache, ReadAt, RelPath, WriteAt};
 use muzamana_torrent::Info;
-use sha1::{Digest, Sha1};
 
 /// Positioned access to a torrent's concatenated bytes. Called from blocking
 /// threads, several at once.
@@ -22,7 +21,7 @@ pub fn hash_piece(storage: &dyn Storage, info: &Info, piece: u32) -> io::Result<
     let range = info.piece_range(piece);
     let mut buf = vec![0u8; (range.end - range.start) as usize];
     storage.read(range.start, &mut buf)?;
-    Ok(Sha1::digest(&buf).into())
+    Ok(muzamana_torrent::sha1(&buf))
 }
 
 /// A torrent's files on a [`Backend`], one path per file. Padding files and

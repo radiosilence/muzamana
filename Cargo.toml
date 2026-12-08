@@ -14,6 +14,7 @@ muzamana-backend = { path = "crates/muzamana-backend" }
 muzamana-engine = { path = "crates/muzamana-engine" }
 muzamana-torrent = { path = "crates/muzamana-torrent" }
 
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 anyhow = "1.0.105"
 base64 = "0.23"
 bytes = "1.12"
@@ -21,7 +22,6 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 rand = "0.9"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-sha1 = "0.11"
 sha2 = "0.11"
 tempfile = "3.27"
 thiserror = "2.0.21"

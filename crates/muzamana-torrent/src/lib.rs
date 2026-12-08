@@ -5,6 +5,8 @@ pub mod bencode;
 pub mod create;
 pub mod info;
 pub mod magnet;
+mod sha1;
 
 pub use info::{Attr, FileEntry, Info, InfoHash, Span, hex, is_safe_component};
 pub use magnet::Magnet;
+pub use sha1::sha1;

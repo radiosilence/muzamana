@@ -12,8 +12,7 @@ use std::io;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use sha1::{Digest, Sha1};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 use crate::bencode::Value;
 use crate::info::{Attr, FileEntry, Info, encode_file};
@@ -302,7 +301,7 @@ fn hash_piece(
             Some(i) => src.read_at(i, span.file_offset, dst)?,
         }
     }
-    let h: [u8; 20] = Sha1::digest(&*buf).into();
+    let h = crate::sha1(buf);
     progress.hashed.fetch_add(payload, Ordering::Relaxed);
     if let (Some(cache), Some(key)) = (cache, key) {
         cache.put(key, h);
@@ -438,7 +437,7 @@ mod tests {
                 None => stream.resize(stream.len() + entry.length as usize, 0),
             }
         }
-        let expected: Vec<[u8; 20]> = stream.chunks(32 << 10).map(|c| Sha1::digest(c).into()).collect();
+        let expected: Vec<[u8; 20]> = stream.chunks(32 << 10).map(crate::sha1).collect();
         assert_eq!(&*built.info.pieces, &expected[..]);
         assert_eq!(built.info.payload_length(), 370_006);
         built.info.validate_paths().unwrap();
