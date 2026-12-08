@@ -156,7 +156,7 @@ impl Checklist {
 
         // Indent, cursor bar, tick, the gap before the size, the size and
         // the right margin.
-        let name_width = width.saturating_sub(2 + 2 + 2 + 2 + 9 + 2).max(4);
+        let name_width = width.saturating_sub(2 + 2 + 2 + 2 + 9 + 2).max(1);
         let mut drawn = 0;
         for (here, ticked, item) in self.shown(rows) {
             let bar = if here { "▌ ".cyan() } else { "  ".reset() };
@@ -172,7 +172,7 @@ impl Checklist {
             } else if ticked {
                 base.reset()
             } else {
-                base.grey()
+                base.dim()
             };
             let pad = name_width.saturating_sub(name.width());
             let size = format!("{:>9}", units::bytes(item.size));
@@ -195,8 +195,12 @@ impl Checklist {
         let mut used = 1;
         write!(out, " ")?;
         for (key, what) in keys {
+            let w = key.width() + what.width() + 3;
+            if used + w > width {
+                break;
+            }
             write!(out, " {} {} ", key.bold(), what.dark_grey())?;
-            used += key.width() + what.width() + 3;
+            used += w;
         }
         if self.items.len() > rows {
             let at = format!("{}/{}", self.cursor + 1, self.items.len());
@@ -422,12 +426,42 @@ mod tests {
 
     #[test]
     fn control_characters_are_not_drawn() {
-        let l = Checklist::new(vec![Item {
+        let mut l = Checklist::new(vec![Item {
             path: "a\x1b[2Jb\n".into(),
             size: 1,
             ticked: true,
         }]);
-        assert_eq!(printable(&l.items[0].path), "a?[2Jb?");
+        let mut out = Vec::new();
+        l.draw(&mut out, 80, 24).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("a?[2Jb?") && !out.contains("\x1b[2J"));
+    }
+
+    #[test]
+    fn nothing_drawn_is_wider_than_the_terminal() {
+        let mut l = list(30);
+        for width in [20, 22, 40, 56, 80] {
+            let mut out = Vec::new();
+            l.draw(&mut out, width, 10).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            // Without the escape sequences, each line as it shows.
+            let plain = text
+                .split('\x1b')
+                .enumerate()
+                .map(|(i, part)| {
+                    if i == 0 {
+                        part
+                    } else {
+                        part.trim_start_matches(|c: char| !c.is_ascii_alphabetic())
+                            .get(1..)
+                            .unwrap_or("")
+                    }
+                })
+                .collect::<String>();
+            for line in plain.split("\r\n") {
+                assert!(line.width() <= width, "{line:?} is wider than {width}");
+            }
+        }
     }
 
     #[test]
