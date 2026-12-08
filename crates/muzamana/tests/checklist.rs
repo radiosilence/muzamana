@@ -69,7 +69,7 @@ fn a_checklist_ends_when_its_terminal_hangs_up() {
 
     let mut shown = Vec::new();
     let mut buf = [0; 4096];
-    while !String::from_utf8_lossy(&shown).contains("pick files") {
+    while !String::from_utf8_lossy(&shown).contains("Pick files") {
         let n = main.read(&mut buf).unwrap();
         assert!(n > 0, "the terminal closed before the checklist showed");
         shown.extend_from_slice(&buf[..n]);
