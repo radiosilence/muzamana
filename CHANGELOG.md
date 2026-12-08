@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+### Internal
+
+- **Cargo dependencies updated.** `cargo update` moves 9 crate(s) to their newest releases: `block-buffer`, `getrandom`, `memchr`, `r-efi`, `rcgen`, `serde_json`, `signal-hook-registry`, `windows-link`, `windows-sys`.
+
 ## 0.2.0
 
 ### Changed

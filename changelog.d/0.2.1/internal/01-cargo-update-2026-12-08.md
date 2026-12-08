@@ -1,0 +1,1 @@
+- **Cargo dependencies updated.** `cargo update` moves 9 crate(s) to their newest releases: `block-buffer`, `getrandom`, `memchr`, `r-efi`, `rcgen`, `serde_json`, `signal-hook-registry`, `windows-link`, `windows-sys`.
