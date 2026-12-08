@@ -7,10 +7,19 @@
 //! process always dials, directly (or through a proxy) when the host's port
 //! can be reached and through SSH when it cannot.
 //!
-//! An attempt that loses the SSH connection, or moves no data for too long,
-//! is started again from the scan: finished files are then unchanged, and
-//! the receiver resumes the rest from its part files.
+//! The files to send go in batches, each its own torrent: the first small,
+//! so data starts to move within seconds, and each after it larger, up to a
+//! ceiling. The sender hashes the next batch while the last is sent, so a
+//! copy takes about as long as the slower of hashing and sending rather than
+//! both, and its progress is reported for the whole copy.
+//!
+//! An attempt that loses the SSH connection is started again from the scan:
+//! finished files, the earlier batches' among them, are then unchanged, and
+//! the receiver resumes the rest from its part files. One that moves no data
+//! for too long is reported and waited out.
 
+use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -63,7 +72,7 @@ pub struct Options {
     /// Failed attempts in a row, with no data moved, to give up after;
     /// `None` keeps trying until interrupted.
     pub retries: Option<u32>,
-    /// An attempt that moves no data for this long is started again.
+    /// An attempt that moves no data for this long is reported.
     pub stall: Duration,
     /// `--watch`: the source's end watches it for changes from the moment
     /// a [`Link`] is opened.
@@ -103,6 +112,50 @@ const DIRECT_TIMEOUT: Duration = Duration::from_secs(3);
 const FALLBACK_PATIENCE: Duration = Duration::from_secs(5);
 /// Before any data has arrived, an attempt is given this long.
 const FIRST_DATA: Duration = Duration::from_secs(30);
+/// Bytes in a copy's first batch: hashed in seconds even from a slow disk.
+const FIRST_BATCH: u64 = 256 << 20;
+/// Each batch is twice the last, up to this. Starting a batch takes a
+/// second or two; at this size that is well under one per cent of sending
+/// it, and the batch is still likely to be in the page cache when it is read
+/// again to be sent.
+const MAX_BATCH: u64 = 8 << 30;
+
+/// The first and largest batch sizes. `MZA_BATCH_BYTES=FIRST,MAX`
+/// overrides them, for tests.
+fn batch_sizes() -> (u64, u64) {
+    std::env::var("MZA_BATCH_BYTES")
+        .ok()
+        .and_then(|v| {
+            let (a, b) = v.split_once(',')?;
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        })
+        .unwrap_or((FIRST_BATCH, MAX_BATCH))
+}
+
+/// Splits `send`, in order, into batches of at least `first` bytes, each
+/// twice the size of the last up to `max`. What is left at the end joins
+/// the last batch when it is less than half a batch, so a copy smaller than
+/// one and a half first batches is sent in one.
+fn batches(send: &[Entry], first: u64, max: u64) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let (mut start, mut bytes, mut target) = (0, 0u64, first.max(1));
+    for (i, e) in send.iter().enumerate() {
+        bytes += e.size;
+        if bytes >= target {
+            out.push(start..i + 1);
+            start = i + 1;
+            bytes = 0;
+            target = target.saturating_mul(2).min(max.max(first)).max(1);
+        }
+    }
+    if start < send.len() {
+        match out.last_mut() {
+            Some(last) if bytes < target / 2 => last.end = send.len(),
+            _ => out.push(start..send.len()),
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -174,6 +227,13 @@ pub enum Report {
         name: String,
         bytes: u64,
         files: u64,
+    },
+    /// A copy sent in batches starting on one (counted from 0).
+    Batch {
+        batch: u32,
+        batches: u32,
+        files: u64,
+        bytes: u64,
     },
     Retry {
         attempt: u32,
@@ -267,6 +327,9 @@ pub async fn cycle(
     }
     let start = Instant::now();
     let mut tunnel = opts.tunnel;
+    // Kept for every attempt, so a batch built again finds its piece hashes
+    // cached.
+    let mut piece_length = None;
     let mut attempt = 0;
     // Failed attempts since data last moved.
     let mut failures = 0;
@@ -295,7 +358,7 @@ pub async fn cycle(
             let Some(l) = link.as_mut() else {
                 bail!("no connection to copy over");
             };
-            once(l, src, dst, opts, report, &mut tunnel, &tally).await
+            once(l, src, dst, opts, report, (&mut tunnel, &mut piece_length), &tally).await
         }
         .await;
         match result {
@@ -601,6 +664,8 @@ struct Liveness {
 }
 
 struct LiveState {
+    /// The batch being sent; events of any other are not counted.
+    batch: u32,
     downloaded: u64,
     since: Instant,
     any: bool,
@@ -611,6 +676,7 @@ impl Liveness {
     fn new() -> Liveness {
         Liveness {
             state: Mutex::new(LiveState {
+                batch: 0,
                 downloaded: 0,
                 since: Instant::now(),
                 any: false,
@@ -619,8 +685,9 @@ impl Liveness {
         }
     }
 
-    fn reset(&self) {
+    fn reset(&self, batch: u32) {
         let mut s = self.state.lock().unwrap();
+        s.batch = batch;
         s.since = Instant::now();
         s.downloaded = 0;
         s.any = false;
@@ -631,9 +698,10 @@ impl Liveness {
         self.state.lock().unwrap().since = Instant::now();
     }
 
-    fn saw(&self, downloaded: u64) {
+    /// Notes `downloaded`, the bytes `batch` has moved so far.
+    fn saw(&self, batch: u32, downloaded: u64) {
         let mut s = self.state.lock().unwrap();
-        if downloaded > s.downloaded {
+        if batch == s.batch && downloaded > s.downloaded {
             s.downloaded = downloaded;
             s.since = Instant::now();
             s.any = true;
@@ -669,12 +737,77 @@ fn with_sender_peers(s: &mut Snapshot, sender: Option<&(u32, Vec<PeerProgress>)>
     }
 }
 
+/// The progress of a copy sent in batches, summed over its batches. Each
+/// batch's events carry its number, so one that arrives late, after the
+/// next batch has started, is still counted where it belongs.
+#[derive(Debug, Default)]
+struct Whole {
+    /// Payload bytes and files of the whole copy, less any its builds left
+    /// out.
+    bytes: u64,
+    files: u64,
+    /// Bytes hashed of each batch, and of those how many were cached.
+    hashed: BTreeMap<u32, (u64, u64)>,
+    /// The latest figures of each batch received.
+    received: BTreeMap<u32, Received>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Received {
+    verified: u64,
+    downloaded: u64,
+    files_done: u64,
+    wasted: u64,
+    hash_failures: u64,
+}
+
+impl Whole {
+    /// Hashing of the whole copy, given where `batch` has got to: done,
+    /// total and cached.
+    fn hashing(&mut self, batch: u32, done: u64, cached: u64) -> (u64, u64, u64) {
+        self.hashed.insert(batch, (done, cached));
+        let (done, cached) = self.hashed.values().fold((0, 0), |a, h| (a.0 + h.0, a.1 + h.1));
+        (done, self.bytes, cached)
+    }
+
+    /// Turns a batch's snapshot into one of the whole copy. The rate,
+    /// files in progress and connections stay the batch's.
+    fn progress(&mut self, s: &mut Snapshot) {
+        self.received.insert(
+            s.batch,
+            Received {
+                verified: s.verified,
+                downloaded: s.downloaded,
+                files_done: s.files_done,
+                wasted: s.wasted,
+                hash_failures: s.hash_failures,
+            },
+        );
+        let mut sum = Received::default();
+        for r in self.received.values() {
+            sum.verified += r.verified;
+            sum.downloaded += r.downloaded;
+            sum.files_done += r.files_done;
+            sum.wasted += r.wasted;
+            sum.hash_failures += r.hash_failures;
+        }
+        s.verified = sum.verified;
+        s.downloaded = sum.downloaded;
+        s.files_done = sum.files_done;
+        s.wasted = sum.wasted;
+        s.hash_failures = sum.hash_failures;
+        s.total = self.bytes;
+        s.files_total = self.files;
+    }
+}
+
 /// Passes events on, and acts on those that need it.
 async fn pump(
     rx: &mut mpsc::UnboundedReceiver<(Side, Event)>,
     dst: Arc<Endpoint>,
     live: Arc<Liveness>,
     tally: Arc<Mutex<Tally>>,
+    whole: Arc<Mutex<Option<Whole>>>,
     report: Reporter,
 ) {
     // The sender's connections, when it is this end and reports them.
@@ -686,7 +819,10 @@ async fn pump(
                 continue;
             }
             Event::Progress(s) if side == Side::Dst => {
-                live.saw(s.downloaded);
+                live.saw(s.batch, s.downloaded);
+                if let Some(w) = whole.lock().unwrap().as_mut() {
+                    w.progress(s);
+                }
                 tally.lock().unwrap().downloaded = s.downloaded;
                 with_sender_peers(s, sender_peers.as_ref());
             }
@@ -698,8 +834,19 @@ async fn pump(
             Event::ConnectFailed { error, .. } => {
                 live.state.lock().unwrap().last_error = Some(error.clone());
             }
-            Event::Unreadable { piece, error } if side == Side::Src => {
+            Event::Hashing {
+                done,
+                total,
+                cached,
+                batch,
+            } if side == Side::Src => {
+                if let Some(w) = whole.lock().unwrap().as_mut() {
+                    (*done, *total, *cached) = w.hashing(*batch, *done, *cached);
+                }
+            }
+            Event::Unreadable { piece, error, batch } if side == Side::Src => {
                 let req = Request::GiveUp {
+                    batch: *batch,
                     pieces: vec![*piece],
                     reason: format!("the sender could not read it: {error}"),
                 };
@@ -721,7 +868,7 @@ async fn once(
     dst: &Location,
     opts: &Options,
     report: &Reporter,
-    tunnel: &mut bool,
+    kept: (&mut bool, &mut Option<u64>),
     tally: &Arc<Mutex<Tally>>,
 ) -> anyhow::Result<Outcome> {
     // A stop the last copy gave up on is made before anything else, so
@@ -735,11 +882,13 @@ async fn once(
         r.borrow_and_update();
     }
     let live = Arc::new(Liveness::new());
+    let whole = Arc::new(Mutex::new(None));
     let pump = pump(
         &mut link.events,
         link.d.clone(),
         live.clone(),
         tally.clone(),
+        whole.clone(),
         report.clone(),
     );
     tokio::pin!(pump);
@@ -751,10 +900,11 @@ async fn once(
         opts,
         report,
         live: &live,
+        whole: &whole,
     };
     let mut pumping = true;
     let result = tokio::select! {
-        r = copy.run(tunnel) => r,
+        r = copy.run(kept) => r,
         () = &mut pump => {
             pumping = false;
             Err(anyhow::anyhow!("the connections to both ends closed"))
@@ -835,6 +985,7 @@ struct Copy<'a> {
     opts: &'a Options,
     report: &'a Reporter,
     live: &'a Liveness,
+    whole: &'a Mutex<Option<Whole>>,
 }
 
 impl Copy<'_> {
@@ -900,7 +1051,7 @@ impl Copy<'_> {
         }
     }
 
-    async fn run(&self, tunnel: &mut bool) -> anyhow::Result<Outcome> {
+    async fn run(&self, (tunnel, piece_length): (&mut bool, &mut Option<u64>)) -> anyhow::Result<Outcome> {
         let (sh, dh): (HelloReply, HelloReply) =
             tokio::try_join!(self.s.get(Request::Hello), self.d.get(Request::Hello))?;
         self.phase(Phase::Scanning);
@@ -1017,7 +1168,11 @@ impl Copy<'_> {
             outcome.failed.extend(shown_all(r.failed));
         }
         if !plan.send.is_empty() {
-            let summary = self.transfer(&roots, &plan.send, &sh, &dh, tunnel).await?;
+            let piece_length =
+                *piece_length.get_or_insert_with(|| muzamana_torrent::create::auto_piece_length(plan.bytes));
+            let summary = self
+                .transfer(&roots, &plan.send, &sh, &dh, tunnel, piece_length)
+                .await?;
             outcome.files = summary.files;
             outcome.bytes = summary.bytes;
             outcome.downloaded = summary.downloaded;
@@ -1145,6 +1300,8 @@ impl Copy<'_> {
         }
     }
 
+    /// Sends `send` in batches, building each batch while the one before
+    /// it is sent.
     async fn transfer(
         &self,
         roots: &Roots,
@@ -1152,15 +1309,130 @@ impl Copy<'_> {
         sh: &HelloReply,
         dh: &HelloReply,
         tunnel: &mut bool,
+        piece_length: u64,
     ) -> anyhow::Result<Summary> {
-        self.phase(Phase::Hashing);
-        let built: BuildReply = self
-            .s
-            .get(Request::Build {
+        let (first, max) = batch_sizes();
+        let batches = batches(send, first, max);
+        let n = batches.len();
+        if n > 1 {
+            *self.whole.lock().unwrap() = Some(Whole {
+                bytes: send.iter().map(|e| e.size).sum(),
+                files: send.len() as u64,
+                ..Whole::default()
+            });
+        }
+        let build = |i: usize| {
+            self.s.get::<BuildReply>(Request::Build {
                 root: roots.src.clone(),
-                files: send.iter().map(|e| roots.src_name(&e.path)).collect(),
+                files: send[batches[i].clone()]
+                    .iter()
+                    .map(|e| roots.src_name(&e.path))
+                    .collect(),
+                batch: i as u32,
+                piece_length: Some(piece_length),
             })
-            .await?;
+        };
+        self.phase(Phase::Hashing);
+        let mut ahead = Some(Box::pin(build(0)));
+        let mut ready = None;
+        let mut total = Summary {
+            complete: true,
+            ..Summary::default()
+        };
+        for (i, range) in batches.iter().enumerate() {
+            let built = match ready.take() {
+                Some(r) => r,
+                None => {
+                    let Some(b) = ahead.take() else {
+                        bail!("batch {i} was never built");
+                    };
+                    if i > 0 {
+                        // The sender has not caught up: show it hashing.
+                        self.phase(Phase::Hashing);
+                    }
+                    let r = b.await;
+                    if let Ok(b) = &r {
+                        self.built(i as u32, &send[range.clone()], b);
+                    }
+                    r
+                }
+            }?;
+            ahead = (i + 1 < n).then(|| Box::pin(build(i + 1)));
+            let entries = &send[range.clone()];
+            if n > 1 {
+                (self.report)(Report::Batch {
+                    batch: i as u32,
+                    batches: n as u32,
+                    files: entries.len() as u64,
+                    bytes: entries.iter().map(|e| e.size).sum(),
+                });
+            }
+            let sending = self.send_batch(roots, built, i as u32, sh, dh, &mut *tunnel);
+            tokio::pin!(sending);
+            let summary = loop {
+                tokio::select! {
+                    r = &mut sending => break r?,
+                    r = async {
+                        match ahead.as_mut() {
+                            Some(b) => b.await,
+                            None => std::future::pending().await,
+                        }
+                    }, if ahead.is_some() => {
+                        if let Ok(b) = &r {
+                            self.built(i as u32 + 1, &send[batches[i + 1].clone()], b);
+                        }
+                        ready = Some(r);
+                        ahead = None;
+                    }
+                }
+            };
+            total.files += summary.files;
+            total.bytes += summary.bytes;
+            total.downloaded += summary.downloaded;
+            total.wasted += summary.wasted;
+            total.complete &= summary.complete;
+            total.failed.extend(summary.failed);
+        }
+        Ok(total)
+    }
+
+    /// Puts batch `batch` into the whole copy's totals at the sizes it was
+    /// built with rather than those of the scan, since a file can grow,
+    /// shrink or vanish in between, and reports its hashing as complete.
+    fn built(&self, batch: u32, entries: &[Entry], built: &BuildReply) {
+        let mut whole = self.whole.lock().unwrap();
+        let Some(w) = whole.as_mut() else {
+            return;
+        };
+        let scanned: u64 = entries.iter().map(|e| e.size).sum();
+        let hashed: u64 = built.files.iter().map(|e| e.size).sum();
+        w.bytes = (w.bytes + hashed).saturating_sub(scanned);
+        w.files = (w.files + built.files.len() as u64).saturating_sub(entries.len() as u64);
+        let cached = w.hashed.get(&batch).map_or(0, |h| h.1).min(hashed);
+        let (done, total, cached) = w.hashing(batch, hashed, cached);
+        drop(whole);
+        (self.report)(Report::Event {
+            side: Side::Src,
+            event: Event::Hashing {
+                done,
+                total,
+                cached,
+                batch,
+            },
+        });
+    }
+
+    /// Sends one batch, its torrent built.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_batch(
+        &self,
+        roots: &Roots,
+        built: BuildReply,
+        batch: u32,
+        sh: &HelloReply,
+        dh: &HelloReply,
+        tunnel: &mut bool,
+    ) -> anyhow::Result<Summary> {
         let skipped: Vec<(RelPath, String)> = built
             .skipped
             .into_iter()
@@ -1169,6 +1441,7 @@ impl Copy<'_> {
         if built.files.is_empty() {
             return Ok(Summary {
                 failed: skipped,
+                complete: true,
                 ..Summary::default()
             });
         }
@@ -1184,6 +1457,7 @@ impl Copy<'_> {
         let tls = |peer: &HelloReply| self.opts.tls.then(|| peer.fingerprint.clone());
         let connections = self.opts.connections.max(1);
         let receive = |net: Net, tls: Option<String>| Request::Receive {
+            batch,
             root: roots.dst.clone(),
             info: built.info.clone(),
             files: files.clone(),
@@ -1209,6 +1483,7 @@ impl Copy<'_> {
                 let port = port_of(self.d.get(receive(net, None)).await?)?;
                 self.s
                     .call(Request::Seed {
+                        batch,
                         net: Net::Dial {
                             addr: format!("127.0.0.1:{port}"),
                             route: RouteSpec::Direct,
@@ -1224,6 +1499,7 @@ impl Copy<'_> {
                 let port = port_of(
                     self.s
                         .get(Request::Seed {
+                            batch,
                             net: listen(*tunnel),
                             tls: tls(dh),
                             limit: self.opts.limit,
@@ -1244,6 +1520,7 @@ impl Copy<'_> {
                 let (addr, route) = self.route(&ssh, port, tunnel).await?;
                 self.s
                     .call(Request::Seed {
+                        batch,
                         net: Net::Dial {
                             addr,
                             route,
@@ -1260,7 +1537,7 @@ impl Copy<'_> {
         }
 
         self.phase(Phase::Transferring);
-        self.live.reset();
+        self.live.reset(batch);
         // As in BitTorrent, a transfer that stops moving is waited out, not
         // abandoned: connections are reopened as the two ends can reach each
         // other again, through SSH if the direct path stops working, and a
@@ -1282,6 +1559,10 @@ impl Copy<'_> {
                 }
             }
         };
+        // Nothing of this batch is left running while the next is hashed.
+        // A failure here is the next request's to report.
+        let finish = Request::Finish { batch };
+        let _ = tokio::join!(self.s.call(finish.clone()), self.d.call(finish));
         summary.failed.extend(skipped);
         Ok(summary)
     }
@@ -1291,6 +1572,64 @@ impl Copy<'_> {
 mod tests {
     use super::*;
     use crate::proto::FileProgress;
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn batches_start_small_and_double_to_a_ceiling() {
+        let files = |sizes: &[u64]| -> Vec<Entry> {
+            sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &size)| Entry {
+                    path: RelPath::new(&format!("f{i}")).unwrap(),
+                    kind: Kind::File,
+                    size,
+                    mtime: muzamana_backend::Timestamp { secs: 0, nanos: 0 },
+                    mode: 0o644,
+                    target: None,
+                })
+                .collect()
+        };
+        // One file, or less than one and a half first batches: one batch.
+        assert_eq!(batches(&files(&[1 << 40]), 10, 40), [0..1]);
+        assert_eq!(batches(&files(&[4, 4, 4, 2]), 10, 40), [0..4]);
+        assert!(batches(&[], 10, 40).is_empty());
+        // 10, then 20, then 40 at most; a short tail joins the last.
+        let sizes = [10, 5, 15, 20, 20, 40, 40, 10];
+        assert_eq!(batches(&files(&sizes), 10, 40), [0..1, 1..3, 3..5, 5..6, 6..8]);
+        // A tail of half a batch or more goes on its own.
+        assert_eq!(batches(&files(&[10, 20, 20]), 10, 40), [0..1, 1..2, 2..3]);
+    }
+
+    #[test]
+    fn a_whole_copy_sums_its_batches_however_late_their_events() {
+        let mut w = Whole {
+            bytes: 300,
+            files: 3,
+            ..Whole::default()
+        };
+        let snap = |batch, verified| Snapshot {
+            batch,
+            verified,
+            total: 100,
+            downloaded: verified,
+            files_done: verified / 100,
+            files_total: 1,
+            ..Snapshot::default()
+        };
+        let mut s = snap(0, 100);
+        w.progress(&mut s);
+        let mut s = snap(1, 50);
+        w.progress(&mut s);
+        assert_eq!((s.verified, s.total, s.files_done, s.files_total), (150, 300, 1, 3));
+        // Batch 0's last word, arriving after batch 1 began, changes nothing.
+        let mut s = snap(0, 100);
+        w.progress(&mut s);
+        assert_eq!((s.verified, s.downloaded), (150, 150));
+
+        assert_eq!(w.hashing(0, 100, 40), (100, 300, 40));
+        assert_eq!(w.hashing(1, 30, 0), (130, 300, 40));
+    }
 
     #[test]
     fn a_push_shows_the_senders_connections_and_the_receivers_files() {

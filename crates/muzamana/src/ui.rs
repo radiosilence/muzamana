@@ -413,7 +413,9 @@ impl View {
                 self.print(format!("{what:<8} {size:>9}  {path}"));
             }
             Report::Event { event, .. } => match event {
-                Event::Hashing { done, total, cached } => {
+                Event::Hashing {
+                    done, total, cached, ..
+                } => {
                     self.hashing = (done, total, cached);
                     // Cached pieces come at once; the rate is of those read.
                     self.hash_pace.update(Instant::now(), done.saturating_sub(cached));
@@ -458,6 +460,21 @@ impl View {
                 }
             }
             Report::Warning { message } => self.warn(&message),
+            Report::Batch {
+                batch,
+                batches,
+                files,
+                bytes,
+            } => {
+                if self.verbose && self.style != Style::Quiet {
+                    let line = format!(
+                        "batch {} of {batches}: {files} files ({})",
+                        batch + 1,
+                        units::bytes(bytes)
+                    );
+                    self.log(line);
+                }
+            }
             Report::Shared { magnet, .. } => self.print(magnet),
             Report::Retry {
                 attempt,
@@ -485,15 +502,7 @@ impl View {
         match phase {
             Phase::Connecting => vec![Status::new("connecting", None, String::new())],
             Phase::Scanning => vec![Status::new("scanning", None, String::new())],
-            Phase::Hashing => {
-                let (done, total, cached) = self.hashing;
-                let mut rest = format!("{} / {}", units::bytes(done), units::bytes(total));
-                if cached > 0 {
-                    rest.push_str(&format!("  {} cached", units::bytes(cached)));
-                }
-                rest.push_str(&self.hash_pace.describe(done, total));
-                vec![Status::new("hashing", Some((done, total)), rest)]
-            }
+            Phase::Hashing => vec![self.hashing_line()],
             Phase::Checking => {
                 let (done, total) = self.checking;
                 vec![Status::new(
@@ -564,6 +573,11 @@ impl View {
                         format!("{} / {}  {}", s.files_done, s.files_total, self.last_file),
                     ),
                 ];
+                // A copy sent in batches hashes the next while this one
+                // is sent.
+                if phase == Phase::Transferring && self.hashing.0 < self.hashing.1 {
+                    lines.push(self.hashing_line());
+                }
                 file_lines(s, &mut lines);
                 conn_lines(s, &mut lines);
                 if s.connections == 0
@@ -575,6 +589,16 @@ impl View {
             }
             Phase::Finishing => vec![Status::new("finishing", None, String::new())],
         }
+    }
+
+    fn hashing_line(&self) -> Status {
+        let (done, total, cached) = self.hashing;
+        let mut rest = format!("{} / {}", units::bytes(done), units::bytes(total));
+        if cached > 0 {
+            rest.push_str(&format!("  {} cached", units::bytes(cached)));
+        }
+        rest.push_str(&self.hash_pace.describe(done, total));
+        Status::new("hashing", Some((done, total)), rest)
     }
 
     fn draw(&mut self) {
@@ -744,6 +768,20 @@ mod tests {
         v.phase = Some(Phase::Seeding);
         v.snap = busy_snapshot(0, 3);
         assert_eq!(v.status().len(), 1 + 3);
+    }
+
+    #[test]
+    fn hashing_ahead_shows_beside_the_transfer_until_done() {
+        let mut v = View::new(Style::Plain, false, Arc::default());
+        v.phase = Some(Phase::Transferring);
+        v.snap = busy_snapshot(0, 0);
+        v.hashing = (40, 100, 0);
+        let lines = v.status();
+        let labels: Vec<&str> = lines.iter().map(|l| l.label).collect();
+        assert_eq!(labels, ["copying", "files", "hashing"]);
+        assert_eq!(lines[2].bar, Some((40, 100)));
+        v.hashing = (100, 100, 0);
+        assert_eq!(v.status().len(), 2);
     }
 
     #[test]

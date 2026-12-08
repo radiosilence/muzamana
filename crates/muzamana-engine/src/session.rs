@@ -50,6 +50,8 @@ pub(crate) struct SessionInner {
     pub local_addr: Option<SocketAddr>,
     pub torrents: Mutex<HashMap<InfoHash, Arc<TorrentShared>>>,
     pub cancel: CancellationToken,
+    /// Cancelled once the listener, if there is one, has been closed.
+    pub closed: CancellationToken,
 }
 
 #[derive(Clone)]
@@ -89,9 +91,17 @@ impl Session {
             local_addr: listener.as_ref().map(|l| l.local_addr()).transpose()?,
             torrents: Mutex::new(HashMap::new()),
             cancel: CancellationToken::new(),
+            closed: CancellationToken::new(),
         });
-        if let Some(l) = listener {
-            tokio::spawn(accept_loop(inner.clone(), l));
+        match listener {
+            Some(l) => {
+                let inner = inner.clone();
+                tokio::spawn(async move {
+                    accept_loop(inner.clone(), l).await;
+                    inner.closed.cancel();
+                });
+            }
+            None => inner.closed.cancel(),
         }
         Ok(Session(inner))
     }
@@ -118,6 +128,12 @@ impl Session {
     pub fn shutdown(&self) {
         self.0.cancel.cancel();
         self.0.torrents.lock().unwrap().clear();
+    }
+
+    /// Resolves once the listener has been closed after [`Session::shutdown`],
+    /// so that its port can be bound again.
+    pub async fn closed(&self) {
+        self.0.closed.cancelled().await;
     }
 }
 
