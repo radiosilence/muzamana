@@ -138,6 +138,7 @@ impl Checklist {
                 if let Some(t) = self.ticked.get_mut(self.cursor) {
                     *t = !*t;
                 }
+                self.cursor = (self.cursor + 1).min(last);
             }
             Key::All => {
                 let all = self.ticked.iter().all(|&t| t);
@@ -497,6 +498,20 @@ mod tests {
         assert_eq!(
             l.press(Key::Confirm, 10),
             Some(Done::Confirmed(vec![true, false, false]))
+        );
+    }
+
+    #[test]
+    fn toggling_moves_down_to_untick_a_block() {
+        let mut l = list(4);
+        l.press(Key::Down, 10);
+        l.press(Key::Toggle, 10);
+        l.press(Key::Toggle, 10);
+        l.press(Key::Toggle, 10);
+        l.press(Key::Toggle, 10);
+        assert_eq!(
+            l.press(Key::Confirm, 10),
+            Some(Done::Confirmed(vec![true, false, false, true]))
         );
     }
 
