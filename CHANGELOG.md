@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1
+
+### Changed
+
+- **Ticking a file in the `--pick` checklist moves to the next one.** Holding space ticks or unticks a run of files.
+
 ## 0.3.0
 
 ### Changed
