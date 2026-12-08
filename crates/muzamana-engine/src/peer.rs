@@ -22,7 +22,7 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 use crate::bitfield::Bitfield;
 use crate::ext::{ExtHandshake, METADATA_PIECE, MetadataMsg, UT_METADATA};
 use crate::picker::{BlockOutcome, ConnId};
-use crate::torrent::{Cmd, Event, PeerCounters, State, TorrentShared};
+use crate::torrent::{BUFFERED_KIB, Cmd, Event, PeerCounters, State, TorrentShared};
 use crate::transport::{Link, PeerAddr, PeerStream};
 use crate::window::Window;
 use crate::wire::{BLOCK, BlockRef, Codec, Handshake, Message};
@@ -530,9 +530,9 @@ impl Conn {
         self.tick_down += len;
         self.counters.downloaded.fetch_add(len, Ordering::Relaxed);
 
-        let outcome = self.t.state.lock().unwrap().picker.on_block(self.id, b);
+        let outcome = self.t.state.lock().unwrap().picker.on_block(self.id, b, data);
         match outcome {
-            BlockOutcome::Accepted { cancel } => {
+            BlockOutcome::Accepted { cancel, piece: done } => {
                 self.window.delivered(now, len);
                 self.t.downloaded.fetch_add(len, Ordering::Relaxed);
                 if let Some(other) = cancel
@@ -540,16 +540,19 @@ impl Conn {
                 {
                     let _ = p.tx.send(Cmd::Cancel(b));
                 }
-                // Waiting here for a disk slot holds back reading from this
-                // peer, which is the backpressure a slow disk needs.
-                let permit = self.t.disk.clone().acquire_owned().await.map_err(|_| closed())?;
-                let t = self.t.clone();
-                tokio::task::spawn_blocking(move || {
-                    let at = b.piece as u64 * t.info.piece_length + b.offset as u64;
-                    let r = t.storage.write(at, &data);
-                    drop(permit);
-                    t.block_written(b, r);
-                });
+                if let Some(blocks) = done {
+                    // Waiting here for room holds back reading from this
+                    // peer, which is the backpressure a slow disk needs.
+                    let kib = (self.t.info.piece_size(piece).div_ceil(1024) as u32).min(BUFFERED_KIB);
+                    let permit = self
+                        .t
+                        .buffered
+                        .clone()
+                        .acquire_many_owned(kib)
+                        .await
+                        .map_err(|_| closed())?;
+                    self.t.piece_received(piece, blocks, permit);
+                }
             }
             BlockOutcome::Duplicate | BlockOutcome::Unexpected => {
                 self.t.wasted.fetch_add(len, Ordering::Relaxed);

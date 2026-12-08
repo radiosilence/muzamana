@@ -6,14 +6,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use muzamana_torrent::{Info, InfoHash};
-use tokio::sync::{Notify, Semaphore, mpsc, watch};
+use sha1::{Digest, Sha1};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::bitfield::Bitfield;
 use crate::picker::{ConnId, Order, Picker};
 use crate::session::SessionInner;
-use crate::storage::{Storage, hash_piece};
+use crate::storage::Storage;
 use crate::transport::{Link, PeerAddr, Via};
 use crate::wire::{BlockRef, Handshake};
 
@@ -228,14 +230,20 @@ pub(crate) struct TorrentShared {
     verified_bytes: AtomicU64,
     complete: watch::Sender<bool>,
     pub cancel: CancellationToken,
-    /// Bounds block reads and writes in flight across the torrent.
+    /// Bounds block reads in flight across the torrent.
     pub disk: Arc<Semaphore>,
+    /// KiB of received pieces waiting to be checked and written. A
+    /// connection that completes a piece waits here, so a slow disk holds
+    /// back reading from the network rather than letting pieces pile up.
+    pub buffered: Arc<Semaphore>,
     hashing: Arc<Semaphore>,
     dial: Notify,
 }
 
-/// Disk operations in flight per torrent.
+/// Disk reads in flight per torrent.
 const DISK_OPS: usize = 64;
+/// KiB of received pieces held per torrent until they are written.
+pub(crate) const BUFFERED_KIB: u32 = 64 * 1024;
 /// Reconnect delay after a connection to a known address ends.
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
 /// Failures before an address that was found (rather than given) is dropped.
@@ -289,6 +297,7 @@ impl Torrent {
             verified_bytes: AtomicU64::new(verified_bytes),
             complete: watch::Sender::new(complete),
             disk: Arc::new(Semaphore::new(DISK_OPS)),
+            buffered: Arc::new(Semaphore::new(BUFFERED_KIB as usize)),
             hashing: Arc::new(Semaphore::new(
                 std::thread::available_parallelism().map_or(4, |n| n.get()),
             )),
@@ -503,45 +512,41 @@ impl TorrentShared {
         });
     }
 
-    /// A block write finished (or failed).
-    pub(crate) fn block_written(self: &Arc<Self>, b: BlockRef, result: std::io::Result<()>) {
-        let mut s = self.state.lock().unwrap();
-        match result {
-            Ok(()) => {
-                if s.picker.write_done(b.piece) {
-                    drop(s);
-                    self.spawn_verify(b.piece);
-                }
-            }
-            Err(e) => {
-                s.picker.write_failed(b);
-                drop(s);
-                self.emit(Event::StorageError {
-                    piece: b.piece,
-                    kind: e.kind(),
-                    error: e.to_string(),
-                });
-            }
-        }
-    }
-
-    fn spawn_verify(self: &Arc<Self>, piece: u32) {
+    /// Every block of `piece` has arrived: checks it against its hash and,
+    /// if it matches, writes it whole. `_buffered` is held until then.
+    pub(crate) fn piece_received(self: &Arc<Self>, piece: u32, blocks: Vec<Bytes>, _buffered: OwnedSemaphorePermit) {
         let t = self.clone();
         tokio::spawn(async move {
             let Ok(_permit) = t.hashing.clone().acquire_owned().await else {
                 return;
             };
             let (storage, info) = (t.storage.clone(), t.info.clone());
-            let result = tokio::task::spawn_blocking(move || hash_piece(&*storage, &info, piece)).await;
-            let ok = matches!(&result, Ok(Ok(h)) if *h == t.info.pieces[piece as usize]);
-            if let Ok(Err(e)) = &result {
-                t.emit(Event::StorageError {
-                    piece,
-                    kind: e.kind(),
-                    error: e.to_string(),
-                });
+            let result = tokio::task::spawn_blocking(move || {
+                let range = info.piece_range(piece);
+                let mut buf = Vec::with_capacity((range.end - range.start) as usize);
+                for b in &blocks {
+                    buf.extend_from_slice(b);
+                }
+                // Trailing padding never travels and reads as zeros.
+                buf.resize((range.end - range.start) as usize, 0);
+                if <[u8; 20]>::from(Sha1::digest(&buf)) != info.pieces[piece as usize] {
+                    return Ok(false);
+                }
+                storage.write(range.start, &buf).map(|()| true)
+            })
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+            match result {
+                Ok(ok) => t.verified(piece, ok),
+                Err(e) => {
+                    t.state.lock().unwrap().picker.restart(piece);
+                    t.emit(Event::StorageError {
+                        piece,
+                        kind: e.kind(),
+                        error: e.to_string(),
+                    });
+                }
             }
-            t.verified(piece, ok);
         });
     }
 

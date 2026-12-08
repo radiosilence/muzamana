@@ -6,11 +6,15 @@
 //! early) or rarest first (for swarms). A block can be requested from two
 //! connections at once, but only near the end, or when the first request has
 //! gone unanswered for long enough that the connection looks stuck.
+//!
+//! A piece's blocks are held here as they arrive and handed over together
+//! once the last one is in, so the piece can be checked and written whole.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use muzamana_torrent::Info;
 use rand::Rng;
 
@@ -42,14 +46,20 @@ struct Partial {
     received: u32,
     /// Leading blocks that hold data; the rest are all padding.
     payload_blocks: u32,
-    writes_pending: u32,
+    /// Each block's data once received; empty until then, and for padding.
+    data: Vec<Bytes>,
     contributors: Vec<ConnId>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum BlockOutcome {
     /// Keep it. `cancel` also requested it and should be told not to send.
-    Accepted { cancel: Option<ConnId> },
+    /// `piece` holds the piece's blocks, in order, when this one completed
+    /// it; trailing padding blocks are empty.
+    Accepted {
+        cancel: Option<ConnId>,
+        piece: Option<Vec<Bytes>>,
+    },
     /// Already have this block.
     Duplicate,
     /// Not a block of a piece in progress, or the wrong size.
@@ -214,7 +224,7 @@ impl Picker {
                 blocks,
                 received: n - payload_blocks,
                 payload_blocks,
-                writes_pending: 0,
+                data: vec![Bytes::new(); n as usize],
                 contributors: Vec::new(),
             };
             self.unstarted -= 1;
@@ -298,8 +308,8 @@ impl Picker {
         }
     }
 
-    /// Records a block arriving from `conn`.
-    pub fn on_block(&mut self, conn: ConnId, b: BlockRef) -> BlockOutcome {
+    /// Records block `b` arriving from `conn` with `data`.
+    pub fn on_block(&mut self, conn: ConnId, b: BlockRef, data: Bytes) -> BlockOutcome {
         if self.have.get(b.piece) {
             return BlockOutcome::Duplicate;
         }
@@ -322,36 +332,19 @@ impl Picker {
             Block::Requested { first, second, .. } => [Some(first), second].into_iter().flatten().find(|&c| c != conn),
         };
         p.blocks[idx] = Block::Received;
+        p.data[idx] = data;
         p.received += 1;
-        p.writes_pending += 1;
         if !p.contributors.contains(&conn) {
             p.contributors.push(conn);
         }
-        BlockOutcome::Accepted { cancel }
+        let piece = (p.received as usize == p.blocks.len()).then(|| std::mem::take(&mut p.data));
+        BlockOutcome::Accepted { cancel, piece }
     }
 
-    /// A block's write finished. Returns true when the piece is complete on
-    /// storage and can be verified.
-    pub fn write_done(&mut self, piece: u32) -> bool {
-        match self.partial.get_mut(&piece) {
-            Some(p) => {
-                p.writes_pending -= 1;
-                p.writes_pending == 0 && p.received as usize == p.blocks.len()
-            }
-            None => false,
-        }
-    }
-
-    /// A block write failed: it has to be fetched again.
-    pub fn write_failed(&mut self, b: BlockRef) {
-        if let Some(p) = self.partial.get_mut(&b.piece) {
-            p.writes_pending -= 1;
-            let idx = (b.offset / BLOCK) as usize;
-            if matches!(p.blocks[idx], Block::Received) {
-                p.blocks[idx] = Block::Free;
-                p.received -= 1;
-            }
-        }
+    /// Fetches `piece` again from the start, as after it could not be
+    /// written.
+    pub fn restart(&mut self, piece: u32) {
+        self.on_verified(piece, false);
     }
 
     /// Records a hash check. On failure the piece starts over and the
@@ -370,6 +363,7 @@ impl Picker {
         for b in &mut p.blocks[..p.payload_blocks as usize] {
             *b = Block::Free;
         }
+        p.data = vec![Bytes::new(); p.blocks.len()];
         p.received = p.blocks.len() as u32 - p.payload_blocks;
         std::mem::take(&mut p.contributors)
     }
@@ -487,8 +481,15 @@ mod tests {
 
         let unique: Vec<BlockRef> = out.iter().chain(&out2[..4]).copied().collect();
         assert_eq!(p.received().filter(|r| r.1 > 0).count(), 0);
+        let mut done = Vec::new();
         for b in &unique {
-            assert!(matches!(p.on_block(1, *b), BlockOutcome::Accepted { .. }));
+            match p.on_block(1, *b, Bytes::from(vec![(b.offset / BLOCK) as u8; b.len as usize])) {
+                BlockOutcome::Accepted {
+                    piece: Some(blocks), ..
+                } => done.push((b.piece, blocks)),
+                BlockOutcome::Accepted { piece: None, .. } => {}
+                other => panic!("{other:?}"),
+            }
         }
         // Received in full, the last piece's short block included, but not
         // yet verified.
@@ -496,10 +497,15 @@ mod tests {
             p.received().collect::<Vec<_>>(),
             vec![(0, 32768), (1, 32768), (2, 32768), (3, 100)]
         );
-        for b in &unique {
-            if p.write_done(b.piece) {
-                assert!(p.on_verified(b.piece, true).is_empty());
-            }
+        // Each piece is handed over once, with its blocks in order.
+        assert_eq!(done.iter().map(|d| d.0).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        assert_eq!(
+            done[0].1.iter().map(|b| (b.len(), b[0])).collect::<Vec<_>>(),
+            vec![(16384, 0), (16384, 1)]
+        );
+        assert_eq!(done[3].1.iter().map(Bytes::len).collect::<Vec<_>>(), vec![100]);
+        for (piece, _) in done {
+            assert!(p.on_verified(piece, true).is_empty());
         }
         assert!(p.is_complete());
     }
@@ -511,11 +517,14 @@ mod tests {
         let all = Bitfield::full(1);
         let mut out = Vec::new();
         p.pick(7, &all, 10, Instant::now(), SECOND, &mut out);
-        for b in &out {
-            p.on_block(7, *b);
-        }
-        assert!(!p.write_done(0));
-        assert!(p.write_done(0));
+        assert!(matches!(
+            p.on_block(7, out[0], Bytes::new()),
+            BlockOutcome::Accepted { piece: None, .. }
+        ));
+        assert!(matches!(
+            p.on_block(7, out[1], Bytes::new()),
+            BlockOutcome::Accepted { piece: Some(_), .. }
+        ));
         assert_eq!(p.on_verified(0, false), vec![7]);
         let mut again = Vec::new();
         p.pick(8, &all, 10, Instant::now(), SECOND, &mut again);
@@ -544,8 +553,14 @@ mod tests {
         assert!(d.is_empty());
 
         // The first copy to arrive wins; the other requester is cancelled.
-        assert_eq!(p.on_block(2, a[0]), BlockOutcome::Accepted { cancel: Some(1) });
-        assert_eq!(p.on_block(1, a[0]), BlockOutcome::Duplicate);
+        assert_eq!(
+            p.on_block(2, a[0], Bytes::new()),
+            BlockOutcome::Accepted {
+                cancel: Some(1),
+                piece: None
+            }
+        );
+        assert_eq!(p.on_block(1, a[0], Bytes::new()), BlockOutcome::Duplicate);
     }
 
     #[test]
@@ -578,13 +593,15 @@ mod tests {
         assert_eq!(a[0].piece, 0);
         p.unwant(0);
         p.unwant(2);
-        assert_eq!(p.on_block(1, a[0]), BlockOutcome::Unexpected);
+        assert_eq!(p.on_block(1, a[0], Bytes::new()), BlockOutcome::Unexpected);
         let mut b = Vec::new();
         p.pick(1, &all, 10, Instant::now(), SECOND * 100, &mut b);
         assert_eq!(b.iter().map(|x| x.piece).collect::<Vec<_>>(), vec![1, 3]);
         for x in &b {
-            p.on_block(1, *x);
-            assert!(p.write_done(x.piece));
+            assert!(matches!(
+                p.on_block(1, *x, Bytes::new()),
+                BlockOutcome::Accepted { piece: Some(_), .. }
+            ));
             p.on_verified(x.piece, true);
         }
         assert!(p.is_complete());
@@ -602,6 +619,9 @@ mod tests {
         let mut b = Vec::new();
         p.pick(2, &all, 1, Instant::now(), SECOND * 100, &mut b);
         assert_eq!(a, b);
-        assert_eq!(p.on_block(2, BlockRef { len: 5, ..a[0] }), BlockOutcome::Unexpected);
+        assert_eq!(
+            p.on_block(2, BlockRef { len: 5, ..a[0] }, Bytes::new()),
+            BlockOutcome::Unexpected
+        );
     }
 }
