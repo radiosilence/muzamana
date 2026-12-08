@@ -1,0 +1,1 @@
+- **The terminal hang-up test runs in a test binary of its own.**
