@@ -418,6 +418,12 @@ impl Receiving {
         self.session.shutdown();
     }
 
+    /// Stops, and resolves once the listening port is free again.
+    pub async fn close(&self) {
+        self.stop();
+        self.session.closed().await;
+    }
+
     pub fn torrent(&self) -> &Torrent {
         &self.torrent
     }

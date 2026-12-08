@@ -183,15 +183,17 @@ pub async fn build_reporting(
             });
         })
     };
+    // Aborted on drop too: a build run inline, for a local source, is
+    // dropped with its future when the copy fails meanwhile.
     let ticker = {
         let report = report.clone();
-        tokio::spawn(async move {
+        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             loop {
                 tick.tick().await;
                 report();
             }
-        })
+        }))
     };
     let result = {
         let progress = progress.clone();
@@ -214,6 +216,12 @@ impl Sending {
         self.done.cancel();
         self.torrent.stop();
         self.session.shutdown();
+    }
+
+    /// Stops, and resolves once the listening port is free again.
+    pub async fn close(&self) {
+        self.stop();
+        self.session.closed().await;
     }
 }
 

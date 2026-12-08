@@ -192,6 +192,12 @@ pub enum Request {
         pieces: Vec<u32>,
         reason: String,
     },
+    /// Ends batch `batch`'s sending and receiving once its transfer is
+    /// over, closing its listener, so that nothing of it is left running
+    /// while the next batch is hashed and the next can bind the same port.
+    Finish {
+        batch: u32,
+    },
     /// Stops whatever is being sent or received.
     Stop,
     /// Ends a session for good: a host session stops, rather than waiting

@@ -60,7 +60,7 @@ struct State {
     /// Torrents built, by batch: the one being sent and the one built
     /// ahead of it.
     prepared: Vec<(u32, Prepared)>,
-    sending: Option<Sending>,
+    sending: Option<(u32, Sending)>,
     receiving: Option<(u32, Arc<Receiving>)>,
     /// Set by `stop`, so a `receive` still checking files when it came does
     /// not start afterwards.
@@ -144,6 +144,11 @@ impl Worker {
             } => {
                 let pinned = self.pinned(tls.as_deref())?;
                 let mut st = self.state.lock().await;
+                // The last batch's listener is closed first: with a fixed
+                // port, this batch binds the same one.
+                if let Some((_, old)) = st.sending.take() {
+                    old.close().await;
+                }
                 let (_, prepared) = st
                     .prepared
                     .iter()
@@ -151,9 +156,7 @@ impl Worker {
                     .context("nothing has been built to send")?;
                 let (sending, started) =
                     send::seed(prepared, &net, pinned.as_ref(), limit, peers, self.stamped(batch)).await?;
-                if let Some(old) = st.sending.replace(sending) {
-                    old.stop();
-                }
+                st.sending = Some((batch, sending));
                 reply(started)
             }
             Request::Receive {
@@ -166,7 +169,14 @@ impl Worker {
                 limit,
             } => {
                 let pinned = self.pinned(tls.as_deref())?;
-                self.state.lock().await.stopped = false;
+                let old = {
+                    let mut st = self.state.lock().await;
+                    st.stopped = false;
+                    st.receiving.take()
+                };
+                if let Some((_, old)) = old {
+                    old.close().await;
+                }
                 let (receiving, started) =
                     recv::receive(&root, &info, files, &net, pinned.as_ref(), limit, self.stamped(batch)).await?;
                 let mut st = self.state.lock().await;
@@ -183,6 +193,22 @@ impl Worker {
                 let r = self.state.lock().await.receiving.as_ref().map(|(_, r)| r.clone());
                 let r = r.context("nothing is being received")?;
                 reply(r.wait().await.map_err(anyhow::Error::msg)?)
+            }
+            Request::Finish { batch } => {
+                let (sending, receiving) = {
+                    let mut st = self.state.lock().await;
+                    st.prepared.retain(|(b, _)| *b != batch);
+                    let sending = st.sending.take_if(|(b, _)| *b == batch);
+                    let receiving = st.receiving.take_if(|(b, _)| *b == batch);
+                    (sending, receiving)
+                };
+                if let Some((_, s)) = sending {
+                    s.close().await;
+                }
+                if let Some((_, r)) = receiving {
+                    r.close().await;
+                }
+                reply(())
             }
             Request::GiveUp { batch, pieces, reason } => {
                 if let Some((b, r)) = &self.state.lock().await.receiving
@@ -233,7 +259,7 @@ impl Worker {
         if let Some(p) = &st.building {
             p.cancel.store(true, Ordering::Relaxed);
         }
-        if let Some(s) = st.sending.take() {
+        if let Some((_, s)) = st.sending.take() {
             s.stop();
         }
         if let Some((_, r)) = st.receiving.take() {

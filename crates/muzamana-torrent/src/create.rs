@@ -215,6 +215,10 @@ pub fn build(
     let mut hashes = vec![[0u8; 20]; num_pieces];
     let threads = opts.threads.clamp(1, num_pieces.max(1));
 
+    // Ends the other threads once one fails to read. Kept apart from
+    // `progress.cancel`, which belongs to the caller, so that a caller
+    // leaving out the file that failed can build again with the same one.
+    let failed = AtomicBool::new(false);
     let results: Vec<Vec<(u32, [u8; 20])>> = std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
@@ -222,7 +226,7 @@ pub fn build(
                     let mut out = Vec::new();
                     let mut buf = vec![0u8; piece_length as usize];
                     loop {
-                        if progress.cancel.load(Ordering::Relaxed) {
+                        if progress.cancel.load(Ordering::Relaxed) || failed.load(Ordering::Relaxed) {
                             break;
                         }
                         let piece = next.fetch_add(1, Ordering::Relaxed);
@@ -232,7 +236,7 @@ pub fn build(
                         match hash_piece(&skeleton, &source_of, files, src, cache, piece, &mut buf, progress) {
                             Ok(h) => out.push((piece, h)),
                             Err(e) => {
-                                progress.cancel.store(true, Ordering::Relaxed);
+                                failed.store(true, Ordering::Relaxed);
                                 failure.lock().unwrap().get_or_insert(e);
                                 break;
                             }

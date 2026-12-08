@@ -132,7 +132,7 @@ On a terminal, progress is a few lines redrawn in place: hashing, checking what 
 
 When stderr is not a terminal, progress is one plain line every ten seconds, naming the busiest file.
 
-`--json` prints one JSON object per line on stdout instead: phases, the plan, progress events from either side, and a final `{"type":"done",…}` or `{"type":"error",…}`. Progress events carry the files in progress (`active`, busiest first, with `files_active` counting them all) and the connections (`peers`), so scripts see what the terminal view shows. A copy sent in more than one batch reports `{"type":"batch","batch":…,"batches":…,"files":…,"bytes":…}` as each batch starts (counted from 0); its `hashing` and `progress` events then count the whole copy (`total`, `verified`, `files_total`, `files_done`, `downloaded`), carrying the `batch` they came from, while the rate, files in progress and connections are those of the batch being sent.
+`--json` prints one JSON object per line on stdout instead: phases, the plan, progress events from either side, and a final `{"type":"done",…}` or `{"type":"error",…}`. Progress events carry the files in progress (`active`, busiest first, with `files_active` counting them all) and the connections (`peers`), so scripts see what the terminal view shows. A copy sent in more than one batch reports `{"type":"batch","batch":…,"batches":…,"files":…,"bytes":…}` as each batch starts (counted from 0); its `hashing` and `progress` events then count the whole copy (`total`, `verified`, `files_total`, `files_done`, `downloaded`), carrying the `batch` they came from (left out for batch 0), while the rate, files in progress and connections are those of the batch being sent.
 
 ## Public torrents
 

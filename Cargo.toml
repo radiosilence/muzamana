@@ -26,7 +26,7 @@ sha2 = "0.11"
 tempfile = "3.27"
 thiserror = "2.0.21"
 tokio = { version = "1.54", features = ["full"] }
-tokio-util = { version = "0.7.20", features = ["codec"] }
+tokio-util = { version = "0.7.20", features = ["codec", "rt"] }
 tracing = "0.1.44"
 
 [profile.release]

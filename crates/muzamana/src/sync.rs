@@ -13,10 +13,10 @@
 //! copy takes about as long as the slower of hashing and sending rather than
 //! both, and its progress is reported for the whole copy.
 //!
-//! An attempt that loses the SSH connection, or moves no data for too long,
-//! is started again from the scan: finished files, the earlier batches'
-//! among them, are then unchanged, and the receiver resumes the rest from
-//! its part files.
+//! An attempt that loses the SSH connection is started again from the scan:
+//! finished files, the earlier batches' among them, are then unchanged, and
+//! the receiver resumes the rest from its part files. One that moves no data
+//! for too long is reported and waited out.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -72,7 +72,7 @@ pub struct Options {
     /// Failed attempts in a row, with no data moved, to give up after;
     /// `None` keeps trying until interrupted.
     pub retries: Option<u32>,
-    /// An attempt that moves no data for this long is started again.
+    /// An attempt that moves no data for this long is reported.
     pub stall: Duration,
     /// `--watch`: the source's end watches it for changes from the moment
     /// a [`Link`] is opened.
@@ -664,6 +664,8 @@ struct Liveness {
 }
 
 struct LiveState {
+    /// The batch being sent; events of any other are not counted.
+    batch: u32,
     downloaded: u64,
     since: Instant,
     any: bool,
@@ -674,6 +676,7 @@ impl Liveness {
     fn new() -> Liveness {
         Liveness {
             state: Mutex::new(LiveState {
+                batch: 0,
                 downloaded: 0,
                 since: Instant::now(),
                 any: false,
@@ -682,8 +685,9 @@ impl Liveness {
         }
     }
 
-    fn reset(&self) {
+    fn reset(&self, batch: u32) {
         let mut s = self.state.lock().unwrap();
+        s.batch = batch;
         s.since = Instant::now();
         s.downloaded = 0;
         s.any = false;
@@ -694,9 +698,10 @@ impl Liveness {
         self.state.lock().unwrap().since = Instant::now();
     }
 
-    fn saw(&self, downloaded: u64) {
+    /// Notes `downloaded`, the bytes `batch` has moved so far.
+    fn saw(&self, batch: u32, downloaded: u64) {
         let mut s = self.state.lock().unwrap();
-        if downloaded > s.downloaded {
+        if batch == s.batch && downloaded > s.downloaded {
             s.downloaded = downloaded;
             s.since = Instant::now();
             s.any = true;
@@ -814,10 +819,10 @@ async fn pump(
                 continue;
             }
             Event::Progress(s) if side == Side::Dst => {
+                live.saw(s.batch, s.downloaded);
                 if let Some(w) = whole.lock().unwrap().as_mut() {
                     w.progress(s);
                 }
-                live.saw(s.downloaded);
                 tally.lock().unwrap().downloaded = s.downloaded;
                 with_sender_peers(s, sender_peers.as_ref());
             }
@@ -1345,7 +1350,11 @@ impl Copy<'_> {
                         // The sender has not caught up: show it hashing.
                         self.phase(Phase::Hashing);
                     }
-                    b.await
+                    let r = b.await;
+                    if let Ok(b) = &r {
+                        self.built(i as u32, &send[range.clone()], b);
+                    }
+                    r
                 }
             }?;
             ahead = (i + 1 < n).then(|| Box::pin(build(i + 1)));
@@ -1358,7 +1367,7 @@ impl Copy<'_> {
                     bytes: entries.iter().map(|e| e.size).sum(),
                 });
             }
-            let sending = self.send_batch(roots, entries, built, i as u32, sh, dh, &mut *tunnel);
+            let sending = self.send_batch(roots, built, i as u32, sh, dh, &mut *tunnel);
             tokio::pin!(sending);
             let summary = loop {
                 tokio::select! {
@@ -1369,6 +1378,9 @@ impl Copy<'_> {
                             None => std::future::pending().await,
                         }
                     }, if ahead.is_some() => {
+                        if let Ok(b) = &r {
+                            self.built(i as u32 + 1, &send[batches[i + 1].clone()], b);
+                        }
                         ready = Some(r);
                         ahead = None;
                     }
@@ -1384,12 +1396,37 @@ impl Copy<'_> {
         Ok(total)
     }
 
+    /// Puts batch `batch` into the whole copy's totals at the sizes it was
+    /// built with rather than those of the scan, since a file can grow,
+    /// shrink or vanish in between, and reports its hashing as complete.
+    fn built(&self, batch: u32, entries: &[Entry], built: &BuildReply) {
+        let mut whole = self.whole.lock().unwrap();
+        let Some(w) = whole.as_mut() else {
+            return;
+        };
+        let scanned: u64 = entries.iter().map(|e| e.size).sum();
+        let hashed: u64 = built.files.iter().map(|e| e.size).sum();
+        w.bytes = (w.bytes + hashed).saturating_sub(scanned);
+        w.files = (w.files + built.files.len() as u64).saturating_sub(entries.len() as u64);
+        let cached = w.hashed.get(&batch).map_or(0, |h| h.1).min(hashed);
+        let (done, total, cached) = w.hashing(batch, hashed, cached);
+        drop(whole);
+        (self.report)(Report::Event {
+            side: Side::Src,
+            event: Event::Hashing {
+                done,
+                total,
+                cached,
+                batch,
+            },
+        });
+    }
+
     /// Sends one batch, its torrent built.
     #[allow(clippy::too_many_arguments)]
     async fn send_batch(
         &self,
         roots: &Roots,
-        entries: &[Entry],
         built: BuildReply,
         batch: u32,
         sh: &HelloReply,
@@ -1401,14 +1438,6 @@ impl Copy<'_> {
             .into_iter()
             .map(|(p, e)| (roots.dst_name(&p), e))
             .collect();
-        if let Some(w) = self.whole.lock().unwrap().as_mut() {
-            for (p, _) in &skipped {
-                if let Some(e) = entries.iter().find(|e| e.path == *p) {
-                    w.bytes = w.bytes.saturating_sub(e.size);
-                    w.files = w.files.saturating_sub(1);
-                }
-            }
-        }
         if built.files.is_empty() {
             return Ok(Summary {
                 failed: skipped,
@@ -1508,7 +1537,7 @@ impl Copy<'_> {
         }
 
         self.phase(Phase::Transferring);
-        self.live.reset();
+        self.live.reset(batch);
         // As in BitTorrent, a transfer that stops moving is waited out, not
         // abandoned: connections are reopened as the two ends can reach each
         // other again, through SSH if the direct path stops working, and a
@@ -1530,6 +1559,10 @@ impl Copy<'_> {
                 }
             }
         };
+        // Nothing of this batch is left running while the next is hashed.
+        // A failure here is the next request's to report.
+        let finish = Request::Finish { batch };
+        let _ = tokio::join!(self.s.call(finish.clone()), self.d.call(finish));
         summary.failed.extend(skipped);
         Ok(summary)
     }
