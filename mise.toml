@@ -1,4 +1,12 @@
 [tools]
 rust = { version = "latest", components = "rustfmt,clippy" }
-just = "latest"
 lefthook = "latest"
+
+[settings]
+# Including tasks from a git source is experimental in mise.
+experimental = true
+
+# Tasks shared by radiosilence's repositories, from repo-tools' main; this
+# repository's own come after, so one of the same name wins.
+[task_config]
+includes = ["git::https://github.com/radiosilence/repo-tools.git//tasks?ref=main", "mise-tasks"]

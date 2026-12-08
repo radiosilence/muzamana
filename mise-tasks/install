@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Install the binary into ~/.cargo/bin"
+set -euo pipefail
+cargo install --locked --path crates/muzamana
