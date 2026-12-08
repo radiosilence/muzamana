@@ -13,6 +13,8 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use crossterm::style::Stylize;
 use crossterm::{cursor, execute, queue, terminal};
 
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
 use crate::pick::Item;
 use crate::units;
 
@@ -127,49 +129,118 @@ impl Checklist {
             .fold((0, 0), |(n, b), (i, _)| (n + 1, b + i.size))
     }
 
-    /// The item lines shown in `rows` rows, without colour: the cursor's
-    /// marker, the tick, the size and the path.
-    pub fn lines(&self, rows: usize) -> Vec<(bool, String)> {
+    /// The items shown in `rows` rows: whether each is under the cursor,
+    /// whether it is ticked, and the item.
+    fn shown(&self, rows: usize) -> impl Iterator<Item = (bool, bool, &Item)> {
         self.items
             .iter()
             .zip(&self.ticked)
             .enumerate()
             .skip(self.top)
             .take(rows)
-            .map(|(i, (item, t))| {
-                let here = i == self.cursor;
-                let line = format!(
-                    "{} [{}] {:>9}  {}",
-                    if here { '>' } else { ' ' },
-                    if *t { 'x' } else { ' ' },
-                    units::bytes(item.size),
-                    printable(&item.path)
-                );
-                (here, line)
-            })
-            .collect()
+            .map(|(i, (item, t))| (i == self.cursor, *t, item))
     }
 
     fn draw(&mut self, out: &mut impl Write, width: usize, height: usize) -> io::Result<()> {
-        let rows = height.saturating_sub(3).max(1);
+        let rows = rows(height);
         self.scroll(rows);
-        queue!(out, cursor::MoveTo(0, 0), terminal::Clear(terminal::ClearType::All))?;
-        let head = "pick files   space: tick   a: all   enter: confirm   q: cancel";
-        write!(out, "{}\r\n", crate::ui::fit(head, width).bold())?;
-        for (here, line) in self.lines(rows) {
-            let line = crate::ui::fit(&line, width);
-            if here {
-                write!(out, "{}\r\n", line.reverse())?;
+        queue!(out, cursor::MoveTo(0, 0))?;
+
+        let (n, bytes) = self.picked();
+        end_line(out)?;
+        let count = format!("{n} of {} picked · {}", self.items.len(), units::bytes(bytes));
+        let count = crate::ui::fit(&count, width.saturating_sub(14));
+        write!(out, "  {}  {}", "Pick files".bold(), count.dark_grey())?;
+        end_line(out)?;
+        end_line(out)?;
+
+        // Indent, cursor bar, tick, the gap before the size, the size and
+        // the right margin.
+        let name_width = width.saturating_sub(2 + 2 + 2 + 2 + 9 + 2).max(4);
+        let mut drawn = 0;
+        for (here, ticked, item) in self.shown(rows) {
+            let bar = if here { "▌ ".cyan() } else { "  ".reset() };
+            let tick = if ticked { "● ".green() } else { "○ ".dark_grey() };
+            let name = shorten(&printable(&item.path), name_width);
+            let (dir, base) = name.rsplit_once('/').unwrap_or(("", &name));
+            write!(out, "  {bar}{tick}")?;
+            if !dir.is_empty() {
+                write!(out, "{}", format!("{dir}/").dark_grey())?;
+            }
+            let base = if here {
+                base.bold()
+            } else if ticked {
+                base.reset()
             } else {
-                write!(out, "{line}\r\n")?;
+                base.grey()
+            };
+            let pad = name_width.saturating_sub(name.width());
+            let size = format!("{:>9}", units::bytes(item.size));
+            write!(out, "{base}{:pad$}  {}", "", size.dark_grey())?;
+            end_line(out)?;
+            drawn += 1;
+        }
+        for _ in drawn..rows {
+            end_line(out)?;
+        }
+
+        end_line(out)?;
+        let keys = [
+            ("↑↓", "move"),
+            ("space", "tick"),
+            ("a", "all"),
+            ("enter", "confirm"),
+            ("esc", "cancel"),
+        ];
+        let mut used = 1;
+        write!(out, " ")?;
+        for (key, what) in keys {
+            write!(out, " {} {} ", key.bold(), what.dark_grey())?;
+            used += key.width() + what.width() + 3;
+        }
+        if self.items.len() > rows {
+            let at = format!("{}/{}", self.cursor + 1, self.items.len());
+            if let Some(gap) = width.checked_sub(used + at.len() + 2) {
+                write!(out, "{:gap$}{}", "", at.dark_grey())?;
             }
         }
-        let (n, bytes) = self.picked();
-        let foot = format!("{n} of {} picked, {}", self.items.len(), units::bytes(bytes));
-        queue!(out, cursor::MoveTo(0, (height.saturating_sub(1)) as u16))?;
-        write!(out, "{}", crate::ui::fit(&foot, width).dark_grey())?;
+        queue!(out, terminal::Clear(terminal::ClearType::FromCursorDown))?;
         out.flush()
     }
+}
+
+/// Ends a line, clearing only what follows it on the terminal, so a
+/// redraw does not flash.
+fn end_line(out: &mut impl Write) -> io::Result<()> {
+    queue!(out, terminal::Clear(terminal::ClearType::UntilNewLine))?;
+    write!(out, "\r\n")
+}
+
+/// Item rows shown on a terminal `height` rows high: all but the title and
+/// the keys, each with a blank line between it and the list.
+fn rows(height: usize) -> usize {
+    height.saturating_sub(5).max(1)
+}
+
+/// `s` in at most `width` columns, cut from the middle so that the start
+/// of the path and the file's extension both stay.
+fn shorten(s: &str, width: usize) -> String {
+    if s.width() <= width {
+        return s.to_owned();
+    }
+    let tail_width = width / 2;
+    let head = crate::ui::fit(s, width.saturating_sub(1 + tail_width));
+    let mut tail = Vec::new();
+    let mut w = 0;
+    for c in s.chars().rev() {
+        w += c.width().unwrap_or(0);
+        if w > tail_width {
+            break;
+        }
+        tail.push(c);
+    }
+    let tail: String = tail.into_iter().rev().collect();
+    format!("{head}…{tail}")
 }
 
 /// `s` with control characters, which a torrent's names may carry, shown
@@ -207,7 +278,7 @@ pub fn run(items: Vec<Item>, stop: &AtomicBool) -> io::Result<Option<Vec<bool>>>
             Ok((w, h)) if w > 0 && h > 0 => (w, h),
             _ => (80, 24),
         };
-        let (width, height) = ((w as usize).max(20), (h as usize).max(4));
+        let (width, height) = ((w as usize).max(20), (h as usize).max(6));
         list.draw(&mut err, width, height)?;
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -225,7 +296,7 @@ pub fn run(items: Vec<Item>, stop: &AtomicBool) -> io::Result<Option<Vec<bool>>>
         let Some(key) = Key::from_event(k) else {
             continue;
         };
-        match list.press(key, height.saturating_sub(3).max(1)) {
+        match list.press(key, rows(height)) {
             Some(Done::Confirmed(ticks)) => return Ok(Some(ticks)),
             Some(Done::Cancelled) => return Ok(None),
             None => {}
@@ -347,18 +418,27 @@ mod tests {
             size: 1,
             ticked: true,
         }]);
-        assert!(l.lines(1)[0].1.ends_with("a?[2Jb?"));
+        assert_eq!(printable(&l.items[0].path), "a?[2Jb?");
     }
 
     #[test]
     fn the_window_follows_the_cursor() {
         let mut l = list(10);
-        assert_eq!(l.lines(3).len(), 3);
+        assert_eq!(l.shown(3).count(), 3);
         l.press(Key::PageDown, 3);
         l.press(Key::Down, 3);
-        let shown: Vec<String> = l.lines(3).into_iter().map(|(_, s)| s).collect();
-        assert!(shown[0].ends_with("f2") && shown[2].starts_with("> [x]") && shown[2].ends_with("f4"));
+        let shown: Vec<_> = l.shown(3).map(|(here, _, i)| (here, i.path.as_str())).collect();
+        assert_eq!(shown, [(false, "f2"), (false, "f3"), (true, "f4")]);
         l.press(Key::Home, 3);
-        assert!(l.lines(3)[0].0);
+        assert!(l.shown(3).next().unwrap().0);
+    }
+
+    #[test]
+    fn long_names_lose_their_middle() {
+        let name = "Show/Person_of_Interest_S03E01_x265_1080p_BluRay.mkv";
+        let short = shorten(name, 30);
+        assert_eq!(short.width(), 30);
+        assert!(short.starts_with("Show/Person") && short.ends_with("BluRay.mkv") && short.contains('…'));
+        assert_eq!(shorten("a.mkv", 30), "a.mkv");
     }
 }

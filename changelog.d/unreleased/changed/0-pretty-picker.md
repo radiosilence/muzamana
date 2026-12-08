@@ -1,0 +1,1 @@
+- **A cleaner `--pick` checklist.** Ticks show as filled and hollow dots, the cursor as a coloured bar, directories dimmed beside the file name, sizes in a right-hand column, and long names cut from the middle so the extension stays visible. The list redraws in place instead of clearing the screen on every key.
