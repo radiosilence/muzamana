@@ -1221,6 +1221,40 @@ fn events<'a>(lines: &'a [serde_json::Value], side: &str, kind: &str) -> Vec<&'a
         .collect()
 }
 
+/// Each batch's listener is closed before the next binds, so a fixed
+/// `--port` serves every batch, in a push and in a pull.
+#[test]
+fn every_batch_listens_on_a_fixed_port() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("remote-home");
+    fs::create_dir(&home).unwrap();
+    let src = t.path().join("src");
+    fs::create_dir(&src).unwrap();
+    for i in 0..4 {
+        fs::write(src.join(format!("f{i}.bin")), bytes(200_000, i)).unwrap();
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+
+    run(mza(&home)
+        .env("MZA_BATCH_BYTES", "200000,200000")
+        .args(["--port", &port])
+        .arg(format!("{}/", src.display()))
+        .arg("box:pushed"));
+    same(&src, &home.join("pushed"));
+
+    let pulled = t.path().join("pulled");
+    run(mza(&home)
+        .env("MZA_BATCH_BYTES", "200000,200000")
+        .args(["--port", &port, "box:pushed/"])
+        .arg(&pulled));
+    same(&src, &pulled);
+}
+
 #[test]
 fn a_copy_in_batches_reports_the_whole_copy_and_deletes_once() {
     let t = tempfile::tempdir().unwrap();
