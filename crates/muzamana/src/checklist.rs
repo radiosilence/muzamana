@@ -147,23 +147,20 @@ impl Checklist {
         queue!(out, cursor::MoveTo(0, 0))?;
 
         let (n, bytes) = self.picked();
-        end_line(out)?;
         let count = format!("{n} of {} picked · {}", self.items.len(), units::bytes(bytes));
-        let count = crate::ui::fit(&count, width.saturating_sub(14));
-        write!(out, "  {}  {}", "Pick files".bold(), count.dark_grey())?;
-        end_line(out)?;
+        let count = crate::ui::fit(&count, width.saturating_sub(13));
+        write!(out, " {}  {}", "Pick files".bold(), count.dark_grey())?;
         end_line(out)?;
 
-        // Indent, cursor bar, tick, the gap before the size, the size and
-        // the right margin.
-        let name_width = width.saturating_sub(2 + 2 + 2 + 2 + 9 + 2).max(1);
-        let mut drawn = 0;
+        // Cursor bar, tick, the gap before the size, the size and the
+        // right margin.
+        let name_width = width.saturating_sub(1 + 2 + 1 + 9 + 1).max(1);
         for (here, ticked, item) in self.shown(rows) {
-            let bar = if here { "▌ ".cyan() } else { "  ".reset() };
+            let bar = if here { "▌".cyan() } else { " ".reset() };
             let tick = if ticked { "● ".green() } else { "○ ".dark_grey() };
             let name = shorten(&printable(&item.path), name_width);
             let (dir, base) = name.rsplit_once('/').unwrap_or(("", &name));
-            write!(out, "  {bar}{tick}")?;
+            write!(out, "{bar}{tick}")?;
             if !dir.is_empty() {
                 write!(out, "{}", format!("{dir}/").dark_grey())?;
             }
@@ -176,15 +173,10 @@ impl Checklist {
             };
             let pad = name_width.saturating_sub(name.width());
             let size = format!("{:>9}", units::bytes(item.size));
-            write!(out, "{base}{:pad$}  {}", "", size.dark_grey())?;
-            end_line(out)?;
-            drawn += 1;
-        }
-        for _ in drawn..rows {
+            write!(out, "{base}{:pad$} {}", "", size.dark_grey())?;
             end_line(out)?;
         }
 
-        end_line(out)?;
         let keys = [
             ("↑↓", "move"),
             ("space", "tick"),
@@ -199,12 +191,12 @@ impl Checklist {
             if used + w > width {
                 break;
             }
-            write!(out, " {} {} ", key.bold(), what.dark_grey())?;
+            write!(out, "{} {}  ", key.bold(), what.dark_grey())?;
             used += w;
         }
         if self.items.len() > rows {
             let at = format!("{}/{}", self.cursor + 1, self.items.len());
-            if let Some(gap) = width.checked_sub(used + at.len() + 2) {
+            if let Some(gap) = width.checked_sub(used + at.len() + 1) {
                 write!(out, "{:gap$}{}", "", at.dark_grey())?;
             }
         }
@@ -221,9 +213,9 @@ fn end_line(out: &mut impl Write) -> io::Result<()> {
 }
 
 /// Item rows shown on a terminal `height` rows high: all but the title and
-/// the keys, each with a blank line between it and the list.
+/// the keys.
 fn rows(height: usize) -> usize {
-    height.saturating_sub(5).max(1)
+    height.saturating_sub(2).max(1)
 }
 
 /// `path` in at most `width` columns. Its directory, the same for most
@@ -291,7 +283,7 @@ pub fn run(items: Vec<Item>, stop: &AtomicBool) -> io::Result<Option<Vec<bool>>>
             Ok((w, h)) if w > 0 && h > 0 => (w, h),
             _ => (80, 24),
         };
-        let (width, height) = ((w as usize).max(20), (h as usize).max(6));
+        let (width, height) = ((w as usize).max(20), (h as usize).max(3));
         list.draw(&mut err, width, height)?;
         loop {
             if stop.load(Ordering::Relaxed) {
