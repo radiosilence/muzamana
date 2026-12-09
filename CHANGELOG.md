@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.0
+
+### Changed
+
+- **Copies start and end sooner.** The host's address is looked up in SSH's configuration while the connection to it opens, not after the files are hashed; each end makes its TLS certificate while the ends exchange their first requests rather than before answering them; the piece hash cache loads without hashing its keys again; and a copy ends as soon as ssh exits rather than at the next of checks 50 ms apart.
+- **Transfers spend less CPU per byte.** A received piece is hashed where its blocks arrived and written with one vectored call, where each block used to be written on its own and the piece read back to be checked. SHA-1 comes from AWS-LC, which has vector code for CPUs without SHA extensions. The sender reads requested blocks that follow one another together into buffers it reuses, without a hand-off to another thread when they are already in memory (on Linux), and writes them with one vectored write. Received blocks are held in memory until their piece is complete, up to 64 MiB of pieces in progress and 64 MiB of complete ones waiting for the disk, which then holds back reading from the network. A cancel now reaches every block not yet written, and a choke drops them; a peer with the fast extension is sent a reject for each.
+- **One connection keeps up on fast, long paths.** The sender writes only while the kernel reports its socket writable, as ssh, rsync and nc do, rather than until the send buffer is full. Where BBR's start-up window was larger than the buffer, the excess queued at the bottleneck until packets dropped. Each write also ends on a whole segment, so the end of one is not sent as a short packet before the next arrives.
+- **Copies ask the other mza for 128 KiB blocks rather than 16 KiB.** Each block is a request and a message of its own, and with the changes above it was the per-block work that held a fast copy back: together they take a 1 GiB copy over loopback on a four-core machine from about 480 MB/s in 0.3.1 to about 960 MB/s, on half the CPU per byte. Padding between files is still left out, and public torrents keep 16 KiB blocks. The control protocol stays `mza/6`, since every mza that speaks it already serves blocks of up to 128 KiB.
+
+### Fixed
+
+- **Piece hashes cached before the rename to mza are used again.** A cache written by leech was moved into place but rejected for its old header, so every copy hashed its files afresh and appended to a file that then grew without limit. Such a cache is now read and rewritten, and a cache file that cannot be read is replaced.
+
+### Internal
+
+- **The measured speed is brought up to date.** The README measures 4 GB over the network, with and without the piece hash cache, gives the loopback measurement as one sentence of CPU cost, and no longer compares with 0.3.1.
+
 ## 0.3.1
 
 ### Changed
