@@ -1,0 +1,1 @@
+- **A watched file named through a symbolic link stays watched where the link leads.** When the directory holding the link is removed and made again under `--watch`, the file is watched again in its target's directory rather than in the link's.
