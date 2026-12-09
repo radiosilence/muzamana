@@ -2,7 +2,7 @@
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, RwLock};
 
 use bytes::Bytes;
 use muzamana_backend::{Backend, HandleCache, ReadAt, RelPath, WriteAt};
@@ -44,18 +44,11 @@ pub struct FileStorage {
     sized: Vec<AtomicBool>,
     readers: HandleCache<dyn ReadAt>,
     writers: HandleCache<dyn WriteAt>,
-    /// Taken around writes, file `i` under lock `i % WRITE_LOCKS`.
-    write_locks: Vec<Mutex<()>>,
 }
 
 /// Open files kept per storage. Enough for many connections streaming
 /// different files, few enough to stay clear of descriptor limits.
 const OPEN_FILES: usize = 64;
-/// Writes to one file are made one at a time. The kernel holds a file's
-/// inode lock through a buffered write anyway, and threads waiting there
-/// spin while the holder copies; waiting here, they sleep. Files sharing a
-/// lock only rarely write at once.
-const WRITE_LOCKS: usize = 64;
 
 impl FileStorage {
     /// `paths[i]` is where `info.files[i]` lives; padding entries are ignored.
@@ -75,14 +68,7 @@ impl FileStorage {
             writable,
             readers: HandleCache::new(OPEN_FILES),
             writers: HandleCache::new(OPEN_FILES),
-            write_locks: (0..WRITE_LOCKS).map(|_| Mutex::new(())).collect(),
         }
-    }
-
-    fn write_lock(&self, file: usize) -> MutexGuard<'_, ()> {
-        self.write_locks[file % WRITE_LOCKS]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Points file `file` somewhere else, as after renaming it into place.
@@ -201,7 +187,6 @@ impl FileStorage {
                 }
                 at = end;
             }
-            let _held = self.write_lock(span.file);
             w.write_all_vectored_at(&parts, span.file_offset)?;
         }
         Ok(())
