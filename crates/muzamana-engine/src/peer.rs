@@ -1,39 +1,50 @@
 //! One connection to a peer, after the handshake.
 //!
 //! The connection's task reads and handles messages; a writer task owns the
-//! socket's write half. Control messages reach the writer through an
-//! unbounded channel and piece data through a small bounded one, so the
-//! reading side never waits on the socket: two peers uploading to each other
-//! cannot stall with both waiting to write.
+//! socket's write half. Control messages and piece data reach the writer
+//! through channels it drains on its own, so the reading side never waits on
+//! the socket: two peers uploading to each other cannot stall with both
+//! waiting to write.
+//!
+//! Requested blocks that lie next to each other in the torrent are read from
+//! storage together, as one run, and written to the socket with one
+//! vectored write: a blocking-thread hand-off, a read and a write per run
+//! rather than per 16 KiB block.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io;
+use std::io::{self, IoSlice};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use futures_util::{SinkExt, StreamExt};
-use tokio::sync::mpsc;
-use tokio_util::codec::{FramedRead, FramedWrite};
+use tokio::io::{AsyncWrite, AsyncWriteExt, WriteHalf};
+use tokio::sync::{Notify, mpsc};
+use tokio_util::codec::{Encoder, FramedRead};
 
 use crate::bitfield::Bitfield;
 use crate::ext::{ExtHandshake, METADATA_PIECE, MetadataMsg, UT_METADATA};
 use crate::picker::{BlockOutcome, ConnId};
+use crate::storage::Storage;
 use crate::torrent::{BUFFERED_KIB, Cmd, Event, PeerCounters, State, TorrentShared};
 use crate::transport::{Link, PeerAddr, PeerStream};
 use crate::window::Window;
-use crate::wire::{BLOCK, BlockRef, Codec, Handshake, Message};
+use crate::wire::{BLOCK, BlockRef, Codec, Handshake, Message, piece_header};
 
 /// Requests we queue for one peer, and advertise as `reqq`.
 const MAX_QUEUED: usize = 2048;
-/// Disk reads in flight for one peer's requests.
-const UPLOADS_IN_FLIGHT: usize = 16;
-/// Piece messages waiting for the socket. Small, so a cancel or a choke
-/// still reaches most requests before their data is sent.
-const DATA_QUEUE: usize = 4;
+/// Most bytes read from storage at once for one peer. Reading 256 KiB costs
+/// the same hand-off to a blocking thread and the same system call as
+/// reading one 16 KiB block, and copying it takes tens of microseconds.
+const READ_RUN: usize = 256 * 1024;
+/// Bytes read, or being read, for one peer and not yet written to the
+/// socket: a few runs, so the next is read while the last is written, while
+/// memory per connection stays bounded and a choke still stops what has not
+/// been written.
+const UPLOAD_PIPELINE: usize = 4 * READ_RUN;
 /// Largest block we serve. Peers ask for 16 KiB; some ask for more.
 const MAX_BLOCK: u32 = 128 * 1024;
 /// Seconds of the smoothed rate to keep requested. Once the rate is known
@@ -60,6 +71,88 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// before asking it for more, rather than asking again at once.
 const REJECT_PAUSE: Duration = Duration::from_secs(1);
 
+/// One connection's runs, from when their reads start until they are
+/// written or dropped.
+#[derive(Default)]
+struct Pipeline {
+    state: Mutex<Pending>,
+    /// Signalled as runs leave, so the connection can read more.
+    room: Notify,
+}
+
+#[derive(Default)]
+struct Pending {
+    bytes: usize,
+    /// How many times each block is in the pipeline, and whether the peer
+    /// has cancelled it since: a cancel reaches every block not yet written.
+    blocks: HashMap<BlockRef, (u32, bool)>,
+}
+
+impl Pending {
+    fn remove(&mut self, b: BlockRef) {
+        if let Some(e) = self.blocks.get_mut(&b) {
+            e.0 -= 1;
+            if e.0 == 0 {
+                self.blocks.remove(&b);
+            }
+        }
+    }
+
+    fn cancelled(&self, b: BlockRef) -> bool {
+        self.blocks.get(&b).is_some_and(|e| e.1)
+    }
+}
+
+/// Requested blocks that follow one another in the torrent, read together.
+struct Run {
+    /// Where the run starts in the torrent.
+    at: u64,
+    len: usize,
+    data: Vec<u8>,
+    /// The blocks to send, and where each starts in `data`.
+    blocks: Vec<(BlockRef, usize)>,
+    pipeline: Arc<Pipeline>,
+}
+
+impl Run {
+    /// Reads the run, and returns the blocks that could not be read, which
+    /// are taken out of it.
+    fn read(&mut self, storage: &dyn Storage) -> Vec<(BlockRef, io::Error)> {
+        self.data = vec![0; self.len];
+        if storage.read(self.at, &mut self.data).is_ok() {
+            return Vec::new();
+        }
+        // Block by block, so an error is put down to its own piece and the
+        // blocks that can be read are still sent.
+        let mut failed = Vec::new();
+        let mut i = 0;
+        while i < self.blocks.len() {
+            let (b, off) = self.blocks[i];
+            match storage.read(self.at + off as u64, &mut self.data[off..off + b.len as usize]) {
+                Ok(()) => i += 1,
+                Err(e) => {
+                    self.blocks.remove(i);
+                    self.pipeline.state.lock().unwrap().remove(b);
+                    failed.push((b, e));
+                }
+            }
+        }
+        failed
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        let mut p = self.pipeline.state.lock().unwrap();
+        p.bytes -= self.len;
+        for &(b, _) in &self.blocks {
+            p.remove(b);
+        }
+        drop(p);
+        self.pipeline.room.notify_one();
+    }
+}
+
 type Upload = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 fn closed() -> io::Error {
@@ -80,10 +173,11 @@ struct Conn {
     id: ConnId,
     counters: Arc<PeerCounters>,
     ctrl: mpsc::UnboundedSender<Message>,
-    data: mpsc::Sender<Message>,
+    data: mpsc::UnboundedSender<Run>,
+    pipeline: Arc<Pipeline>,
     fast: bool,
     am_choking: bool,
-    /// `am_choking`, for upload tasks deciding whether to still send.
+    /// `am_choking`, for the writer deciding whether to still send.
     choking: Arc<AtomicBool>,
     am_interested: bool,
     peer_choking: bool,
@@ -129,8 +223,23 @@ pub(crate) async fn run(
     let (rd, wr) = tokio::io::split(stream);
     let mut reader = FramedRead::with_capacity(rd, Codec, 256 * 1024);
     let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
-    let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE);
-    let mut writer = tokio::spawn(write_loop(FramedWrite::new(wr, Codec), ctrl_rx, data_rx));
+    let (data_tx, data_rx) = mpsc::unbounded_channel();
+    let pipeline = Arc::new(Pipeline::default());
+    let choking = Arc::new(AtomicBool::new(true));
+    let fast = theirs.supports_fast();
+    let mut writer = tokio::spawn(
+        Writer {
+            wr,
+            ctrl: ctrl_rx,
+            data: data_rx,
+            pipeline: pipeline.clone(),
+            choking: choking.clone(),
+            fast,
+            t: t.clone(),
+            counters: counters.clone(),
+        }
+        .run(),
+    );
 
     let now = Instant::now();
     let mut c = Conn {
@@ -139,9 +248,10 @@ pub(crate) async fn run(
         counters,
         ctrl: ctrl_tx,
         data: data_tx,
-        fast: theirs.supports_fast(),
+        pipeline,
+        fast,
         am_choking: true,
-        choking: Arc::new(AtomicBool::new(true)),
+        choking,
         am_interested: false,
         peer_choking: true,
         got_bitfield: false,
@@ -186,6 +296,7 @@ pub(crate) async fn run(
                 },
                 Some(cmd) = cmd_rx.recv() => c.on_cmd(cmd)?,
                 Some(done) = c.uploads.next(), if !c.uploads.is_empty() => done?,
+                _ = c.pipeline.room.notified(), if !c.uploads_queued.is_empty() => {}
                 _ = tick.tick() => c.on_tick()?,
             }
             c.start_uploads();
@@ -201,33 +312,95 @@ pub(crate) async fn run(
     (result, moved)
 }
 
-async fn write_loop(
-    mut sink: FramedWrite<tokio::io::WriteHalf<PeerStream>, Codec>,
-    mut ctrl: mpsc::UnboundedReceiver<Message>,
-    mut data: mpsc::Receiver<Message>,
-) -> io::Result<()> {
-    loop {
-        let msg = tokio::select! {
-            biased;
-            m = ctrl.recv() => match m {
-                Some(m) => m,
-                None => return Ok(()),
-            },
-            Some(m) = data.recv() => m,
-        };
-        sink.feed(msg).await?;
-        // Batch whatever else is queued into the same flush, control first.
+/// Owns the socket's write half.
+struct Writer {
+    wr: WriteHalf<PeerStream>,
+    ctrl: mpsc::UnboundedReceiver<Message>,
+    data: mpsc::UnboundedReceiver<Run>,
+    pipeline: Arc<Pipeline>,
+    choking: Arc<AtomicBool>,
+    fast: bool,
+    t: Arc<TorrentShared>,
+    counters: Arc<PeerCounters>,
+}
+
+impl Writer {
+    async fn run(mut self) -> io::Result<()> {
+        let vectored = self.wr.is_write_vectored();
+        let mut buf = BytesMut::new();
+        let mut runs: Vec<Run> = Vec::new();
         loop {
-            if let Ok(m) = ctrl.try_recv() {
-                sink.feed(m).await?;
-            } else if let Ok(m) = data.try_recv() {
-                sink.feed(m).await?;
-            } else {
-                break;
+            tokio::select! {
+                biased;
+                m = self.ctrl.recv() => match m {
+                    Some(m) => Codec.encode(m, &mut buf)?,
+                    None => return Ok(()),
+                },
+                Some(r) = self.data.recv() => runs.push(r),
             }
+            // Whatever else is queued goes in the same write, control first.
+            while let Ok(m) = self.ctrl.try_recv() {
+                Codec.encode(m, &mut buf)?;
+            }
+            while let Ok(r) = self.data.try_recv() {
+                runs.push(r);
+            }
+            // Each block to send: its run, and where it starts in the run.
+            let mut send: Vec<(usize, usize, BlockRef)> = Vec::new();
+            if !runs.is_empty() {
+                // Nothing is sent after a choke, and a fast peer is told its
+                // requests were dropped.
+                let choked = self.choking.load(Ordering::Relaxed);
+                let p = self.pipeline.state.lock().unwrap();
+                for (i, run) in runs.iter().enumerate() {
+                    for &(b, off) in &run.blocks {
+                        if p.cancelled(b) {
+                            continue;
+                        }
+                        if !choked {
+                            send.push((i, off, b));
+                        } else if self.fast {
+                            Codec.encode(Message::Reject(b), &mut buf)?;
+                        }
+                    }
+                }
+            }
+            let heads: Vec<[u8; 13]> = send.iter().map(|&(_, _, b)| piece_header(b)).collect();
+            let block = |&(i, off, b): &(usize, usize, BlockRef)| &runs[i].data[off..off + b.len as usize];
+            if vectored {
+                let mut slices = Vec::with_capacity(1 + 2 * send.len());
+                slices.push(IoSlice::new(&buf));
+                for (h, s) in heads.iter().zip(&send) {
+                    slices.push(IoSlice::new(h));
+                    slices.push(IoSlice::new(block(s)));
+                }
+                write_all_vectored(&mut self.wr, &mut slices).await?;
+            } else {
+                for (h, s) in heads.iter().zip(&send) {
+                    buf.extend_from_slice(h);
+                    buf.extend_from_slice(block(s));
+                }
+                self.wr.write_all(&buf).await?;
+            }
+            self.wr.flush().await?;
+            let sent: u64 = send.iter().map(|&(_, _, b)| b.len as u64).sum();
+            self.counters.uploaded.fetch_add(sent, Ordering::Relaxed);
+            self.t.uploaded.fetch_add(sent, Ordering::Relaxed);
+            buf.clear();
+            runs.clear();
         }
-        sink.flush().await?;
     }
+}
+
+async fn write_all_vectored(w: &mut (impl AsyncWrite + Unpin), mut bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
+    IoSlice::advance_slices(&mut bufs, 0);
+    while !bufs.is_empty() {
+        match w.write_vectored(bufs).await? {
+            0 => return Err(io::ErrorKind::WriteZero.into()),
+            n => IoSlice::advance_slices(&mut bufs, n),
+        }
+    }
+    Ok(())
 }
 
 impl Conn {
@@ -399,7 +572,12 @@ impl Conn {
                 self.set_peer_bits(Bitfield::new(n))?;
             }
             Message::Request(b) => self.on_request(b)?,
-            Message::Cancel(b) => self.uploads_queued.retain(|q| *q != b),
+            Message::Cancel(b) => {
+                self.uploads_queued.retain(|q| *q != b);
+                if let Some(e) = self.pipeline.state.lock().unwrap().blocks.get_mut(&b) {
+                    e.1 = true;
+                }
+            }
             Message::Reject(b) => {
                 if self.outstanding.remove(&b).is_some() {
                     self.t.state.lock().unwrap().picker.release(self.id, b);
@@ -436,65 +614,74 @@ impl Conn {
         Ok(())
     }
 
+    /// Starts reading queued requests, as runs of blocks that follow one
+    /// another, while the pipeline has room.
     fn start_uploads(&mut self) {
-        while self.uploads.len() < UPLOADS_IN_FLIGHT {
-            let Some(b) = self.uploads_queued.pop_front() else {
+        // Under a rate limit a run is no more than the limit lets through at
+        // once, so reading blocks together does not make bursts bigger.
+        let most = self
+            .t
+            .limit
+            .as_ref()
+            .map_or(READ_RUN, |l| (l.burst() as usize).min(READ_RUN));
+        let piece_length = self.t.info.piece_length;
+        let at = |b: BlockRef| b.piece as u64 * piece_length + b.offset as u64;
+        while let Some(&first) = self.uploads_queued.front() {
+            let mut p = self.pipeline.state.lock().unwrap();
+            if p.bytes + most > UPLOAD_PIPELINE {
                 return;
+            }
+            let mut run = Run {
+                at: at(first),
+                len: 0,
+                data: Vec::new(),
+                blocks: Vec::new(),
+                pipeline: self.pipeline.clone(),
             };
+            while let Some(&b) = self.uploads_queued.front() {
+                if at(b) != run.at + run.len as u64 || (run.len > 0 && run.len + b.len as usize > most) {
+                    break;
+                }
+                self.uploads_queued.pop_front();
+                p.blocks.entry(b).or_insert((0, false)).0 += 1;
+                run.blocks.push((b, run.len));
+                run.len += b.len as usize;
+            }
+            p.bytes += run.len;
+            drop(p);
+
             let t = self.t.clone();
             let ctrl = self.ctrl.clone();
             let data = self.data.clone();
             let choking = self.choking.clone();
-            let counters = self.counters.clone();
             let fast = self.fast;
             self.uploads.push(Box::pin(async move {
-                let read = {
+                let (run, failed) = {
                     let _permit = t.disk.clone().acquire_owned().await.map_err(|_| closed())?;
                     let storage = t.storage.clone();
-                    let at = b.piece as u64 * t.info.piece_length + b.offset as u64;
                     tokio::task::spawn_blocking(move || {
-                        let mut buf = vec![0u8; b.len as usize];
-                        storage.read(at, &mut buf).map(|_| Bytes::from(buf))
+                        let failed = run.read(&*storage);
+                        (run, failed)
                     })
                     .await
                     .map_err(io::Error::other)?
                 };
-                let block = match read {
-                    Ok(block) => block,
-                    Err(e) => {
-                        t.emit(Event::StorageError {
-                            piece: b.piece,
-                            kind: e.kind(),
-                            error: e.to_string(),
-                        });
-                        if fast {
-                            let _ = ctrl.send(Message::Reject(b));
-                        }
-                        return Ok(());
-                    }
-                };
-                if choking.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                let len = block.len() as u64;
-                if let Some(l) = &t.limit {
-                    l.take(len).await;
-                    // The wait can be long enough for the peer to have been
-                    // choked meanwhile.
-                    if choking.load(Ordering::Relaxed) {
-                        return Ok(());
+                for (b, e) in failed {
+                    t.emit(Event::StorageError {
+                        piece: b.piece,
+                        kind: e.kind(),
+                        error: e.to_string(),
+                    });
+                    if fast {
+                        let _ = ctrl.send(Message::Reject(b));
                     }
                 }
-                data.send(Message::Piece {
-                    piece: b.piece,
-                    offset: b.offset,
-                    data: block,
-                })
-                .await
-                .map_err(|_| closed())?;
-                counters.uploaded.fetch_add(len, Ordering::Relaxed);
-                t.uploaded.fetch_add(len, Ordering::Relaxed);
-                Ok(())
+                if let Some(l) = &t.limit
+                    && !choking.load(Ordering::Relaxed)
+                {
+                    l.take(run.blocks.iter().map(|(b, _)| b.len as u64).sum()).await;
+                }
+                data.send(run).map_err(|_| closed())
             }));
         }
     }

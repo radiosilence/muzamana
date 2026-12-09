@@ -112,6 +112,17 @@ pub enum Message {
 
 pub struct Codec;
 
+/// A piece message carrying block `b`, up to its data: written ahead of the
+/// data, which can then go to the socket from where it was read.
+pub fn piece_header(b: BlockRef) -> [u8; 13] {
+    let mut h = [0u8; 13];
+    h[..4].copy_from_slice(&(9 + b.len).to_be_bytes());
+    h[4] = 7;
+    h[5..9].copy_from_slice(&b.piece.to_be_bytes());
+    h[9..].copy_from_slice(&b.offset.to_be_bytes());
+    h
+}
+
 fn block(buf: &mut BytesMut) -> BlockRef {
     BlockRef {
         piece: buf.get_u32(),
@@ -340,6 +351,28 @@ mod tests {
             }
         }
         assert_eq!(out, msgs);
+    }
+
+    #[test]
+    fn piece_header_matches_the_encoded_message() {
+        let data = Bytes::from_static(b"some block data");
+        let b = BlockRef {
+            piece: 0x0102_0304,
+            offset: 0x0506_0708,
+            len: data.len() as u32,
+        };
+        let mut encoded = BytesMut::new();
+        Codec
+            .encode(
+                Message::Piece {
+                    piece: b.piece,
+                    offset: b.offset,
+                    data: data.clone(),
+                },
+                &mut encoded,
+            )
+            .unwrap();
+        assert_eq!([&piece_header(b)[..], &data[..]].concat(), encoded[..]);
     }
 
     #[test]
