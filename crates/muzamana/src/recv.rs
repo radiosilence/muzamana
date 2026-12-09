@@ -592,6 +592,10 @@ pub async fn receive_from(
         Order::Sequential
     };
     spec.upload = swarm.public;
+    if !swarm.public {
+        // The peer is another mza, which serves larger blocks.
+        spec.block_size = muzamana_engine::wire::MAX_BLOCK;
+    }
     spec.accept_incoming = swarm.accept_incoming;
     spec.connections_per_peer = swarm.connections_per_peer.max(1);
     spec.stall_timeout = Duration::from_secs(30);

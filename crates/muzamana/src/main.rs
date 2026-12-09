@@ -876,7 +876,7 @@ async fn ls(location: &str, json: bool, rsh: &str, remote_mza: Option<String>) -
     let loc = Location::parse(location);
     let (tx, _rx) = mpsc::unbounded_channel();
     let ep = match &loc {
-        Location::Local(_) => Endpoint::Local(Worker::new(tx)?),
+        Location::Local(_) => Endpoint::Local(Box::new(Worker::new(tx))),
         Location::Remote { host, .. } => Endpoint::Remote(
             Ssh::new(&rsh_argv(rsh)?, host, remote_mza)
                 .connect(tx, std::sync::Arc::new(|m| eprintln!("{m}")), None)

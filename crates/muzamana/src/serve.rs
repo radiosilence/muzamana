@@ -109,7 +109,7 @@ pub async fn stdio(unlink: bool) -> anyhow::Result<()> {
         unlink_self();
     }
     let (events_tx, mut events) = mpsc::unbounded_channel();
-    let worker = Arc::new(Worker::new(events_tx)?);
+    let worker = Arc::new(Worker::new(events_tx));
     let (out_tx, out) = mpsc::unbounded_channel::<ServerMsg>();
     {
         let out_tx = out_tx.clone();
@@ -515,7 +515,7 @@ mod session {
         let d = Arc::new(Daemon {
             dir: dir.to_path_buf(),
             id: id.to_string(),
-            worker: Arc::new(Worker::new(events_tx)?),
+            worker: Arc::new(Worker::new(events_tx)),
             current: Mutex::new(None),
             replies: Mutex::new(BTreeMap::new()),
             attached: watch::Sender::new(false),

@@ -14,6 +14,11 @@ pub const HANDSHAKE_LEN: usize = 68;
 /// Standard block size. Peers may refuse requests for more.
 pub const BLOCK: u32 = 16 * 1024;
 
+/// Largest block mza serves, and asks another mza for: each block is a
+/// request, a disk read and a disk write, and at 16 KiB their overhead is
+/// most of a fast transfer's CPU time.
+pub const MAX_BLOCK: u32 = 128 * 1024;
+
 /// Largest frame accepted. A piece message carries one block, and a bitfield
 /// for a million pieces is 128 KiB, so this leaves room for both.
 const MAX_FRAME: usize = 2 << 20;
@@ -111,6 +116,20 @@ pub enum Message {
 }
 
 pub struct Codec;
+
+/// The length of a piece message ahead of its data.
+pub const PIECE_HEADER: usize = 13;
+
+/// A piece message carrying block `b`, up to its data: written ahead of the
+/// data, which can then go to the socket from where it was read.
+pub fn piece_header(b: BlockRef) -> [u8; PIECE_HEADER] {
+    let mut h = [0u8; PIECE_HEADER];
+    h[..4].copy_from_slice(&(9 + b.len).to_be_bytes());
+    h[4] = 7;
+    h[5..9].copy_from_slice(&b.piece.to_be_bytes());
+    h[9..].copy_from_slice(&b.offset.to_be_bytes());
+    h
+}
 
 fn block(buf: &mut BytesMut) -> BlockRef {
     BlockRef {
@@ -340,6 +359,28 @@ mod tests {
             }
         }
         assert_eq!(out, msgs);
+    }
+
+    #[test]
+    fn piece_header_matches_the_encoded_message() {
+        let data = Bytes::from_static(b"some block data");
+        let b = BlockRef {
+            piece: 0x0102_0304,
+            offset: 0x0506_0708,
+            len: data.len() as u32,
+        };
+        let mut encoded = BytesMut::new();
+        Codec
+            .encode(
+                Message::Piece {
+                    piece: b.piece,
+                    offset: b.offset,
+                    data: data.clone(),
+                },
+                &mut encoded,
+            )
+            .unwrap();
+        assert_eq!([&piece_header(b)[..], &data[..]].concat(), encoded[..]);
     }
 
     #[test]

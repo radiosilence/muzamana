@@ -110,6 +110,34 @@ impl ReadAt for LocalFile {
             std::os::windows::fs::FileExt::seek_read(&self.0, buf, offset)
         }
     }
+
+    /// `preadv2` with `RWF_NOWAIT`, which fails with `EAGAIN` rather than
+    /// wait for pages that are not in memory.
+    #[cfg(target_os = "linux")]
+    fn read_cached_at(&self, mut buf: &mut [u8], mut offset: u64) -> bool {
+        use std::os::fd::AsRawFd;
+        while !buf.is_empty() {
+            let Ok(at) = libc::off_t::try_from(offset) else {
+                return false;
+            };
+            let iov = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.len(),
+            };
+            // SAFETY: one iovec describing `buf`, which outlives the call.
+            let n = unsafe { libc::preadv2(self.0.as_raw_fd(), &iov, 1, at, libc::RWF_NOWAIT) };
+            match usize::try_from(n) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    offset += n as u64;
+                }
+                Err(_) if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return false,
+            }
+        }
+        true
+    }
 }
 
 impl WriteAt for LocalFile {
@@ -128,6 +156,45 @@ impl WriteAt for LocalFile {
             }
             Ok(())
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_all_vectored_at(&self, bufs: &[&[u8]], offset: u64) -> io::Result<()> {
+        use std::io::IoSlice;
+        use std::os::fd::AsRawFd;
+        // Linux's UIO_MAXIOV: the most buffers one call takes.
+        const MAX_IOV: usize = 1024;
+        let mut slices: Vec<IoSlice> = bufs.iter().map(|b| IoSlice::new(b)).collect();
+        let mut rest = &mut slices[..];
+        IoSlice::advance_slices(&mut rest, 0);
+        let mut offset = offset;
+        while !rest.is_empty() {
+            let count = rest.len().min(MAX_IOV);
+            // SAFETY: IoSlice is ABI-compatible with iovec, and each borrows
+            // a buffer that outlives the call.
+            let n = unsafe {
+                libc::pwritev(
+                    self.0.as_raw_fd(),
+                    rest.as_ptr().cast(),
+                    count as libc::c_int,
+                    offset as libc::off_t,
+                )
+            };
+            match n {
+                -1 => {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+                0 => return Err(io::ErrorKind::WriteZero.into()),
+                n => {
+                    IoSlice::advance_slices(&mut rest, n as usize);
+                    offset += n as u64;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
@@ -319,6 +386,24 @@ mod tests {
         let before = m.identity;
         b.open_write(&p).unwrap().write_all_at(b"H", 0).unwrap();
         assert_ne!(b.stat(&p).unwrap().unwrap().identity, before);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_from_memory_only_what_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Local::new(dir.path());
+        let p = RelPath::new("f").unwrap();
+        let data: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
+        b.open_write(&p).unwrap().write_all_at(&data, 0).unwrap();
+        let r = b.open_read(&p).unwrap();
+        let mut buf = vec![0u8; 50_000];
+        // Some file systems cannot say whether a read would wait, and so
+        // never read here; what one does read must be the file's bytes.
+        if r.read_cached_at(&mut buf, 1000) {
+            assert_eq!(buf, data[1000..51_000]);
+        }
+        assert!(!r.read_cached_at(&mut buf, 90_000), "runs past the end");
     }
 
     #[cfg(unix)]

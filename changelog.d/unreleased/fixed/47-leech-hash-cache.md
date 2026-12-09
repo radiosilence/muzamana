@@ -1,0 +1,1 @@
+- **Piece hashes cached before the rename to mza are used again.** A cache written by leech was moved into place but rejected for its old header, so every copy hashed its files afresh and appended to a file that then grew without limit. Such a cache is now read and rewritten, and a cache file that cannot be read is replaced.

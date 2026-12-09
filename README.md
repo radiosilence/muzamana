@@ -157,25 +157,36 @@ mza ls box:backup      # list a directory, here or on a host
 
 ## Measured speed
 
-1 GB of random data between two Linux hosts joined by Tailscale on a direct path (16 ms round trip), one connection (`mza share` on one host, `mza get --peer` on the other, no TLS), with runs of each kind interleaved:
+1 GB of random data from one Linux host to another over Tailscale on a direct path (15 ms round trip), seven runs of each kind interleaved in one session, each timed on the receiving host from the start of its command to its exit. Median and range, in MB/s:
 
-| Transfer | Time |
+| Transfer | MB/s |
 | --- | --- |
-| Plain TCP, one stream (`nc`) | 9.6 to 10.1 s (about 100 MB/s) |
-| mza 0.0.7 | 10.2 s |
-| mza 0.0.8 | 10.0 to 10.1 s |
+| Plain TCP, one stream (`nc`) | 109.6 (80.0 to 109.7) |
+| `rsync` | 102.9 (100.2 to 103.6) |
+| `scp` | 102.6 (99.5 to 102.8) |
+| `mza get` from `mza share`, one connection | 106.0 (99.9 to 107.0) |
+| `mza host:path .`, `--no-tls` | 100.7 (100.3 to 100.8) |
+| `mza host:path .` | 100.1 (97.0 to 100.6) |
 
-A later session on the same path, comparing 0.0.8 with the request queue sizing described below (0.0.9), interleaved:
+0.3.1, interleaved with these: `mza get` 96.6 (91.3 to 104.1), a copy 99.6 (97.3 to 100.1) without TLS and 99.2 (98.8 to 99.4) with it.
 
-| Transfer | Time |
-| --- | --- |
-| Plain TCP, one stream (`nc`) | 11.1 s |
-| mza 0.0.8 | 10.0 to 11.3 s |
-| mza 0.0.9 | 9.7 to 10.1 s |
+A copy moves its data at the rate of plain TCP, 1 GB in 9.2 s. It trails `scp` and `rsync` by its start and finish, about 0.7 s against their 0.6. All three wait half a second for the SSH login; a copy then also starts a host session, hashes the file (from the piece hash cache here, as on any copy after the first), returns 213 KB of piece hashes over SSH and opens its own connections.
 
-mza fills this link with a single connection. An earlier run on the same path took 18.6 s; it could not be reproduced and was most likely the link at the time, which is why a measurement here is always set against plain TCP on the same path in the same session.
+The same transfer over loopback on one host, where the CPU sets the rate (a six-core Intel Core i5-8500T, the receiver writing to tmpfs), seven runs of each interleaved:
+
+| Transfer | MB/s | Receiver CPU, s/GB | Sender CPU, s/GB |
+| --- | --- | --- | --- |
+| `nc` | 1156 | 0.83 | 0.53 |
+| `mza get`, 0.3.1 | 594 | 4.17 | 2.26 |
+| `mza get` | 1274 | 2.61 | 0.63 |
+
+The receiver hashes pieces on several threads, so it keeps ahead of `nc` while using three times its CPU, almost half of it SHA-1, which checking every piece requires.
+
+The sender writes to a connection only while the kernel reports the socket writable, cut to whole segments, as programs built on `poll` such as ssh and nc do; that keeps a third of the send buffer free. An event loop that writes until the kernel refuses more fills all of it, and while BBR starts up on a fast path with some delay, its window is larger than the buffer: everything in the buffer is sent, and what the path cannot hold queues at its bottleneck until packets drop. On the path above, one connection that wrote until the buffer was full ran at 87 MB/s and retransmitted 15 to 26 MB of each gigabyte.
 
 A connection keeps at least three seconds of its smoothed rate in requests (at least 64), as earlier versions did. That rate takes a second to time, so from its first round trip a connection also measures its delivery rate and shortest round trip, and keeps four times their product plus 16 requests when that is more. The queue therefore grows each round trip from the start of a connection rather than waiting for the first rate estimate, and covers round trips too long for three seconds of rate. Through a relay adding 50 ms each way, a connection carries 37 MB in its first second, against 8 MB before.
+
+A link's speed varies between sessions by more than most of the differences above, so each measurement here is set against plain TCP on the same path in the same session.
 
 ## How it works
 

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use muzamana_engine::tls::{Identity, Pinned};
+use muzamana_engine::wire::MAX_BLOCK;
 use muzamana_engine::{
     Bitfield, Connector, Dht, Event, MemStorage, Order, PeerAddr, PeerStats, Session, SessionConfig, Torrent,
     TorrentSpec, Via, metadata, new_peer_id,
@@ -62,17 +63,32 @@ fn seed(session: &Session, info: &Arc<Info>, data: &[u8]) -> Torrent {
     ))
 }
 
-/// Memory storage that takes a while to read, so a transfer lasts long
-/// enough for every connection to it to open.
+/// Memory storage whose reads each take 40 ms, so that a transfer lasts
+/// long enough for the receiver to open its other connections: the sender
+/// reads up to 256 KiB at a time, several at once.
 struct Slow(MemStorage);
 
 impl muzamana_engine::Storage for Slow {
     fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(40));
         self.0.read(offset, buf)
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.0.write(offset, data)
+    }
+}
+
+/// Memory storage that records the length of each write.
+struct Recording(MemStorage, std::sync::Mutex<Vec<usize>>);
+
+impl muzamana_engine::Storage for Recording {
+    fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.0.read(offset, buf)
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.1.lock().unwrap().push(data.len());
         self.0.write(offset, data)
     }
 }
@@ -157,6 +173,33 @@ async fn private_transfer_uses_several_connections() {
     assert!(connected >= 2, "only {connected} connections: {events:?}");
     assert!(events.iter().any(|e| matches!(e, Event::Complete)));
     assert_eq!(l.torrent.stats().hash_failures, 0);
+}
+
+/// A receiver asking for `MAX_BLOCK` gets blocks of that size, and a short
+/// one at the end.
+#[tokio::test(flavor = "multi_thread")]
+async fn private_transfer_in_larger_blocks() {
+    let (info, data) = torrent(3 * 512 * 1024 + 1000, 512 * 1024, true);
+    let seeder = listening(SessionConfig::default()).await;
+    seed(&seeder, &info, &data);
+
+    let receiver = Session::new(SessionConfig::default()).await.unwrap();
+    let storage = Arc::new(Recording(
+        MemStorage::new(vec![0; info.total_length() as usize]),
+        Default::default(),
+    ));
+    let mut spec = TorrentSpec::new(info.clone(), storage.clone(), Bitfield::new(info.num_pieces()));
+    private_receiver(&mut spec);
+    spec.block_size = MAX_BLOCK;
+    let t = receiver.add(spec);
+    t.add_peers([addr_of(&seeder)]);
+    complete(&t, Duration::from_secs(30)).await;
+
+    assert!(*storage.0.0.read().unwrap() == data);
+    let mut writes = storage.1.lock().unwrap().clone();
+    writes.sort();
+    assert_eq!(writes, [vec![1000], vec![MAX_BLOCK as usize; 12]].concat());
+    assert_eq!(t.stats().hash_failures, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

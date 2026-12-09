@@ -11,6 +11,7 @@ use rand::RngCore;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+use crate::pace::Socket;
 use crate::torrent::{Torrent, TorrentShared, TorrentSpec};
 use crate::transport::{Connector, Link, PeerAddr, PeerStream, Via};
 use crate::wire::Handshake;
@@ -168,6 +169,7 @@ async fn accept_loop(s: Arc<SessionInner>, listener: TcpListener) {
 }
 
 async fn incoming(s: &Arc<SessionInner>, tcp: tokio::net::TcpStream, remote: SocketAddr) -> io::Result<()> {
+    let socket = crate::pace::socket(&tcp);
     let (mut stream, theirs) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let mut stream: PeerStream = match &s.tls_server {
             Some(cfg) => Box::new(tokio_rustls::TlsAcceptor::from(cfg.clone()).accept(tcp).await?),
@@ -191,13 +193,18 @@ async fn incoming(s: &Arc<SessionInner>, tcp: tokio::net::TcpStream, remote: Soc
         via: Via::Incoming,
         tls: s.tls_server.is_some(),
     };
-    crate::peer::run(t, stream, theirs, PeerAddr::Ip(remote), link).await.0
+    crate::peer::run(t, stream, socket, theirs, PeerAddr::Ip(remote), link)
+        .await
+        .0
 }
 
 /// Connects to `addr` and exchanges handshakes for `t`.
-pub(crate) async fn dial(t: &Arc<TorrentShared>, addr: &PeerAddr) -> io::Result<(PeerStream, Handshake, Link)> {
+pub(crate) async fn dial(
+    t: &Arc<TorrentShared>,
+    addr: &PeerAddr,
+) -> io::Result<(PeerStream, Option<Socket>, Handshake, Link)> {
     let s = &t.session;
-    let (mut stream, link) = s.connector.connect_link(addr).await?;
+    let (mut stream, link, socket) = s.connector.connect_socket(addr).await?;
     let theirs = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         Handshake::new(t.hash, s.peer_id, s.dht).write(&mut stream).await?;
         Handshake::read(&mut stream).await
@@ -213,7 +220,7 @@ pub(crate) async fn dial(t: &Arc<TorrentShared>, addr: &PeerAddr) -> io::Result<
     if theirs.peer_id == s.peer_id {
         return Err(io::Error::other("connected to ourselves"));
     }
-    Ok((stream, theirs, link))
+    Ok((stream, socket, theirs, link))
 }
 
 #[cfg(test)]

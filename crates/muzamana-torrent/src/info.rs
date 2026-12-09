@@ -6,8 +6,6 @@ use std::ops::Range;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use sha1::{Digest, Sha1};
-
 use crate::bencode::{self, Value};
 
 /// Largest piece accepted from a torrent we did not make. Pieces are read
@@ -23,7 +21,7 @@ pub struct InfoHash(pub [u8; 20]);
 
 impl InfoHash {
     pub fn of(info_bytes: &[u8]) -> InfoHash {
-        InfoHash(Sha1::digest(info_bytes).into())
+        InfoHash(crate::sha1(info_bytes))
     }
 
     pub fn hex(&self) -> String {
