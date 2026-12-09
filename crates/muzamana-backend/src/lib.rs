@@ -390,17 +390,21 @@ impl<H: ?Sized> HandleCache<H> {
         }
     }
 
+    /// The handle for `key` if it is open already.
+    pub fn get(&self, key: usize) -> Option<Arc<H>> {
+        let mut g = self.entries.lock().unwrap();
+        let i = g.iter().position(|(k, _)| *k == key)?;
+        let e = g.remove(i);
+        let h = e.1.clone();
+        g.push(e);
+        Some(h)
+    }
+
     /// The handle for `key`, opening it with `open` on a miss. The most
     /// recently used handles are kept.
     pub fn get_or_open(&self, key: usize, open: impl FnOnce() -> io::Result<Arc<H>>) -> io::Result<Arc<H>> {
-        {
-            let mut g = self.entries.lock().unwrap();
-            if let Some(i) = g.iter().position(|(k, _)| *k == key) {
-                let e = g.remove(i);
-                let h = e.1.clone();
-                g.push(e);
-                return Ok(h);
-            }
+        if let Some(h) = self.get(key) {
+            return Ok(h);
         }
         let h = open()?;
         let mut g = self.entries.lock().unwrap();
@@ -411,12 +415,6 @@ impl<H: ?Sized> HandleCache<H> {
             g.push((key, h.clone()));
         }
         Ok(h)
-    }
-
-    /// The handle for `key` if it is open already.
-    pub fn get(&self, key: usize) -> Option<Arc<H>> {
-        let g = self.entries.lock().unwrap();
-        g.iter().find(|(k, _)| *k == key).map(|(_, h)| h.clone())
     }
 
     pub fn evict(&self, key: usize) {
