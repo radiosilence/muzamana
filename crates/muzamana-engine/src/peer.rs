@@ -46,6 +46,9 @@ const READ_RUN: usize = 256 * 1024;
 /// memory per connection stays bounded and a choke still stops what has not
 /// been written.
 const UPLOAD_PIPELINE: usize = 4 * READ_RUN;
+/// Read buffers kept per torrent for later runs: as many as four
+/// connections' pipelines hold, so at most 4 MiB while a torrent is idle.
+const KEPT_BUFFERS: usize = 4 * UPLOAD_PIPELINE / READ_RUN;
 /// Largest block we serve. Peers ask for 16 KiB; some ask for more.
 const MAX_BLOCK: u32 = 128 * 1024;
 /// Seconds of the smoothed rate to keep requested. Once the rate is known
@@ -104,23 +107,48 @@ impl Pending {
     }
 }
 
+/// Buffers of runs that have been written, for later runs to read into.
+/// A new 256 KiB buffer costs page faults and clearing on every run, which
+/// took a quarter of a sender's CPU.
+#[derive(Default)]
+pub(crate) struct ReadBuffers(Mutex<Vec<Vec<u8>>>);
+
+impl ReadBuffers {
+    /// A buffer of at least `len` bytes, its contents left over.
+    fn take(&self, len: usize) -> Vec<u8> {
+        if len > READ_RUN {
+            return vec![0; len];
+        }
+        self.0.lock().unwrap().pop().unwrap_or_else(|| vec![0; READ_RUN])
+    }
+
+    fn give(&self, buf: Vec<u8>) {
+        let mut kept = self.0.lock().unwrap();
+        if buf.len() == READ_RUN && kept.len() < KEPT_BUFFERS {
+            kept.push(buf);
+        }
+    }
+}
+
 /// Requested blocks that follow one another in the torrent, read together.
 struct Run {
     /// Where the run starts in the torrent.
     at: u64,
     len: usize,
+    /// The run in its first `len` bytes.
     data: Vec<u8>,
     /// The blocks to send, and where each starts in `data`.
     blocks: Vec<(BlockRef, usize)>,
     pipeline: Arc<Pipeline>,
+    buffers: Arc<ReadBuffers>,
 }
 
 impl Run {
     /// Reads the run, and returns the blocks that could not be read, which
     /// are taken out of it.
     fn read(&mut self, storage: &dyn Storage) -> Vec<(BlockRef, io::Error)> {
-        self.data = vec![0; self.len];
-        if storage.read(self.at, &mut self.data).is_ok() {
+        self.data = self.buffers.take(self.len);
+        if storage.read(self.at, &mut self.data[..self.len]).is_ok() {
             return Vec::new();
         }
         // Block by block, so an error is put down to its own piece and the
@@ -150,6 +178,7 @@ impl Drop for Run {
             p.remove(b);
         }
         drop(p);
+        self.buffers.give(std::mem::take(&mut self.data));
         self.pipeline.room.notify_one();
     }
 }
@@ -674,6 +703,7 @@ impl Conn {
                 data: Vec::new(),
                 blocks: Vec::new(),
                 pipeline: self.pipeline.clone(),
+                buffers: self.t.read_buffers.clone(),
             };
             while let Some(&b) = self.uploads_queued.front() {
                 if at(b) != run.at + run.len as u64 || (run.len > 0 && run.len + b.len as usize > most) {

@@ -231,6 +231,7 @@ pub(crate) struct TorrentShared {
     pub cancel: CancellationToken,
     /// Bounds block reads in flight across the torrent.
     pub disk: Arc<Semaphore>,
+    pub read_buffers: Arc<crate::peer::ReadBuffers>,
     /// KiB of received pieces waiting to be checked and written. A
     /// connection that completes a piece waits here, so a slow disk holds
     /// back reading from the network rather than letting pieces pile up.
@@ -298,6 +299,7 @@ impl Torrent {
             verified_bytes: AtomicU64::new(verified_bytes),
             complete: watch::Sender::new(complete),
             disk: Arc::new(Semaphore::new(DISK_OPS)),
+            read_buffers: Arc::default(),
             buffered: Arc::new(Semaphore::new(BUFFERED_KIB as usize)),
             hashing: Arc::new(Semaphore::new(
                 std::thread::available_parallelism().map_or(4, |n| n.get()),
