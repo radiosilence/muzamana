@@ -370,7 +370,8 @@ async fn magnet_metadata_comes_from_a_peer() {
         "test",
     )
     .await
-    .unwrap();
+    .unwrap()
+    .0;
     assert_eq!(got.raw(), info.raw());
 
     // Through the many-peer front end, with dead addresses mixed in.
@@ -387,7 +388,8 @@ async fn magnet_metadata_comes_from_a_peer() {
         4,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .0;
     assert_eq!(got.info_hash(), info.info_hash());
 
     // A peer without the torrent gives nothing.

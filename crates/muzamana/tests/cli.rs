@@ -1023,6 +1023,67 @@ fn a_session_stopped_by_a_signal_removes_its_files() {
     assert_eq!(session_files(home), Vec::<String>::new());
 }
 
+/// Forwards connections on a port of its own to `to`, counting them.
+fn counting_forwarder(to: u16) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = count.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let Ok(client) = client else { return };
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let Ok(server) = TcpStream::connect(("127.0.0.1", to)) else {
+                continue;
+            };
+            for (mut from, mut to) in [
+                (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                (server, client),
+            ] {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(Shutdown::Write);
+                });
+            }
+        }
+    });
+    (port, count)
+}
+
+#[test]
+fn get_fetches_over_the_connection_its_metadata_came_on() {
+    use std::io::{BufRead, BufReader};
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("one.bin");
+    let data = bytes(3_000_000, 23);
+    fs::write(&src, &data).unwrap();
+    let mut share = Background(
+        mza(t.path())
+            .args(["share", "--no-dht", "--addr", "127.0.0.1"])
+            .arg(&src)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut magnet = String::new();
+    BufReader::new(share.0.stdout.take().unwrap())
+        .read_line(&mut magnet)
+        .unwrap();
+    let magnet = magnet.trim();
+    let port: u16 = magnet.rsplit(':').next().unwrap().parse().unwrap();
+    let (via, connections) = counting_forwarder(port);
+    // Only the forwarder's address, so every connection get opens is counted.
+    let bare = magnet.split('&').next().unwrap();
+    let out = t.path().join("out");
+    run(mza(t.path())
+        .args(["get", "--no-dht", "--peer", &format!("127.0.0.1:{via}"), bare])
+        .arg(&out));
+    assert_eq!(fs::read(out.join("one.bin")).unwrap(), data);
+    assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 #[test]
 fn shares_and_gets_a_public_torrent() {
     use std::io::{BufRead, BufReader};

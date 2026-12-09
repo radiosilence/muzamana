@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use base64::Engine as _;
 use muzamana_backend::{Backend, HandleCache, Kind, Local, ReadAt, RelPath};
+use muzamana_engine::metadata::Handoff;
 use muzamana_engine::tls::Pinned;
 use muzamana_engine::{
     Bitfield, Event as TorrentEvent, FileStorage, Order, PeerAddr, Session, Storage, Torrent, TorrentSpec, hash_piece,
@@ -481,6 +482,8 @@ pub struct Swarm {
     pub public: bool,
     /// Bytes a second to hold the transfer to.
     pub limit: Option<u64>,
+    /// The connection the torrent's metadata came over, kept for its data.
+    pub handoff: Option<Handoff>,
 }
 
 /// Starts fetching the torrent `info` (base64) into `root`, from the peer
@@ -506,6 +509,7 @@ pub async fn receive(
         accept_incoming: setup.dial.is_none(),
         public: false,
         limit,
+        handoff: None,
     };
     receive_from(root, info, files.into_iter().map(Some).collect(), swarm, events).await
 }
@@ -642,6 +646,7 @@ pub async fn receive_from(
     spec.events = Some(tx);
     spec.limit = swarm.limit.map(|r| Arc::new(muzamana_engine::RateLimit::new(r)));
     spec.unwanted = unwanted;
+    spec.handoffs = swarm.handoff.into_iter().collect();
     let torrent = swarm.session.add(spec);
     torrent.add_peers(swarm.peers);
 
