@@ -14,6 +14,11 @@
 //! acknowledgements freed, so it leaves as a burst of that size rather than as
 //! 64 KiB segments.
 //!
+//! Most of what such a buffer holds is in flight, so the kernel usually sends
+//! the end of one write before the next arrives. A write that ends part-way
+//! through a segment would send that part as a short segment of its own,
+//! which costs a packet for less data, so writes are cut at whole segments.
+//!
 //! On other systems, and on transports that are not a TCP socket, writes go
 //! out as the stream takes them.
 
@@ -76,7 +81,7 @@ impl Pacer {
                 let mut ready = self.fd.writable().await?;
                 let (sndbuf, queued) = meminfo(fd)?;
                 if let Some(n) = room(sndbuf, queued) {
-                    return Ok(n.max(least));
+                    return Ok(whole_segments(n, maxseg(fd)).max(least));
                 }
                 // poll() finding the socket full is what asks the kernel to
                 // wake its waiters once a third is free again; if it is free
@@ -102,6 +107,22 @@ impl Pacer {
 fn room(sndbuf: u32, queued: u32) -> Option<usize> {
     let free = sndbuf as i64 - queued as i64 - (queued >> 1) as i64;
     (free >= 0).then(|| (free * 2 / 3) as usize)
+}
+
+/// `n` cut down to whole segments of `mss` bytes, where it holds one.
+#[cfg(any(target_os = "linux", test))]
+fn whole_segments(n: usize, mss: usize) -> usize {
+    if mss == 0 || n < mss { n } else { n - n % mss }
+}
+
+/// The connection's segment size, or 0 if the kernel does not say.
+#[cfg(target_os = "linux")]
+fn maxseg(fd: std::os::fd::RawFd) -> usize {
+    let mut v: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: v and len describe a buffer the kernel may fill.
+    let r = unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_MAXSEG, (&raw mut v).cast(), &mut len) };
+    if r == 0 { usize::try_from(v).unwrap_or(0) } else { 0 }
 }
 
 /// The socket's send buffer size and the bytes queued in it, both counted as
@@ -143,6 +164,13 @@ mod tests {
         assert_eq!(room(3_000_000, 2_000_000), Some(0));
         assert_eq!(room(3_000_000, 2_000_002), None);
         assert_eq!(room(16_384, 16_384), None);
+    }
+
+    #[test]
+    fn writes_end_on_a_segment() {
+        assert_eq!(whole_segments(100_000, 1228), 99_468);
+        assert_eq!(whole_segments(1000, 1228), 1000);
+        assert_eq!(whole_segments(100_000, 0), 100_000);
     }
 
     #[cfg(target_os = "linux")]
