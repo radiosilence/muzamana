@@ -1,0 +1,1 @@
+- **The measured speed is brought up to date.** The README measures 4 GB over the network, with and without the piece hash cache, gives the loopback measurement as one sentence of CPU cost, and no longer compares with 0.3.1.
