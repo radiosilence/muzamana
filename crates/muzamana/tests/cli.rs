@@ -9,9 +9,13 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+/// The host sessions a test starts wait a minute rather than a day for a
+/// client that has gone, so none outlives its test for long while those that
+/// drop and reattach the control connection still find theirs.
 fn mza(home: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_mza"));
     c.env("FAKE_SSH_HOME", home)
+        .env("MZA_LINGER", "60")
         .env("XDG_CACHE_HOME", home.join("local-cache"))
         .env("MZA_RSH", fake_ssh())
         .env("MZA_RELEASES", format!("file://{}/no-releases", home.display()))

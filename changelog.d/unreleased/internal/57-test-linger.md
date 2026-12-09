@@ -1,0 +1,1 @@
+- **CLI tests end their host sessions within a minute.** The `mza()` helper sets `MZA_LINGER` to 60 seconds, so a session whose test killed its client no longer waits a day in a deleted directory.

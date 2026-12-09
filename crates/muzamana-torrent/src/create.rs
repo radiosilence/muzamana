@@ -309,19 +309,25 @@ fn hash_piece(
     Ok(h)
 }
 
-/// What a piece is made of, as a cache key: the piece length and, for each
-/// span, the source file's identity and the slice taken from it. `None` when
-/// a file in the piece has no identity.
 fn cache_key(layout: &Info, source_of: &[Option<usize>], files: &[SourceFile], piece: u32) -> Option<[u8; 32]> {
+    piece_key(layout, piece, |f| source_of[f].and_then(|i| files[i].identity))
+}
+
+/// What a piece is made of, as a [`PieceCache`] key: the piece length and,
+/// for each span, the identity of the file it lies in (from `identity`,
+/// given an index into `layout.files`) and the slice taken from it. `None`
+/// when a file in the piece has no identity. Padding needs none.
+pub fn piece_key(layout: &Info, piece: u32, identity: impl Fn(usize) -> Option<[u8; 32]>) -> Option<[u8; 32]> {
     let range = layout.piece_range(piece);
     let mut h = Sha256::new();
     h.update(b"leech-piece-v1");
     h.update(layout.piece_length.to_le_bytes());
     h.update((range.end - range.start).to_le_bytes());
     for span in layout.spans(range.start, range.end - range.start) {
-        match source_of[span.file] {
-            None => h.update(b"pad"),
-            Some(i) => h.update(files[i].identity?),
+        if layout.files[span.file].attr.pad {
+            h.update(b"pad");
+        } else {
+            h.update(identity(span.file)?);
         }
         h.update(span.file_offset.to_le_bytes());
         h.update(span.len.to_le_bytes());

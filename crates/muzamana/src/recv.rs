@@ -22,12 +22,14 @@ use muzamana_engine::{
     Bitfield, Event as TorrentEvent, FileStorage, Order, PeerAddr, Session, Storage, Torrent, TorrentSpec, hash_piece,
 };
 use muzamana_torrent::Info;
+use muzamana_torrent::create::{PieceCache, piece_key};
 use sha2::Digest as _;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::edges::{EdgeStore, Edged, Record, remove_store};
 use crate::filter::PART_SUFFIX;
+use crate::hashcache::HashCache;
 use crate::net;
 use crate::proto::{ACTIVE_FILES, Event, FileProgress, Net, PeerProgress, RecvFile, Snapshot, Started, Summary};
 
@@ -149,7 +151,9 @@ struct Checked {
 /// Files left out are read where they would go (`others`), and from the
 /// edge store an interrupted fetch left, only to verify the pieces they
 /// share with files received; those bytes are copied to the edge store,
-/// where they are kept. Runs on blocking threads.
+/// where they are kept. Pieces read from files with an identity are looked
+/// up in `cache` first, and stored there once they verify. Runs on blocking
+/// threads.
 #[allow(clippy::too_many_arguments)]
 fn check(
     info: &Arc<Info>,
@@ -160,6 +164,7 @@ fn check(
     record: &Record,
     store: Option<&Arc<EdgeStore>>,
     events: &mpsc::UnboundedSender<Event>,
+    cache: Option<&dyn PieceCache>,
 ) -> io::Result<Checked> {
     let n = info.num_pieces();
     let received: Vec<bool> = dests.iter().map(Option::is_some).collect();
@@ -240,6 +245,19 @@ fn check(
             .collect(),
         handles: HandleCache::new(64),
     });
+    // Taken after part files are sized, so the keys describe the bytes read.
+    let identities: Vec<Option<[u8; 32]>> = match cache {
+        Some(_) => source
+            .paths
+            .iter()
+            .map(|p| {
+                p.as_ref()
+                    .and_then(|p| backend.stat(p).ok().flatten())
+                    .and_then(|m| m.identity)
+            })
+            .collect(),
+        None => Vec::new(),
+    };
     let edged = store.map(|st| Edged {
         inner: source.clone(),
         store: st.clone(),
@@ -265,11 +283,27 @@ fn check(
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(&(p, from_store)) = work.get(i) else { return };
-                    let h = match (&edged, from_store) {
-                        (Some(e), true) => hash_piece(e, info, p),
-                        _ => hash_piece(source.as_ref(), info, p),
+                    let want = info.pieces[p as usize];
+                    let verified = match (&edged, from_store) {
+                        (Some(e), true) => hash_piece(e, info, p).is_ok_and(|h| h == want),
+                        _ => {
+                            let read = || hash_piece(source.as_ref(), info, p).is_ok_and(|h| h == want);
+                            match cache.and_then(|c| Some((c, piece_key(info, p, |f| identities[f])?))) {
+                                Some((c, key)) => c.get(&key).map_or_else(
+                                    || {
+                                        let ok = read();
+                                        if ok {
+                                            c.put(key, want);
+                                        }
+                                        ok
+                                    },
+                                    |h| h == want,
+                                ),
+                                None => read(),
+                            }
+                        }
                     };
-                    if h.is_ok_and(|h| h == info.pieces[p as usize]) {
+                    if verified {
                         have.lock().unwrap().set(p);
                     }
                     let d = done.fetch_add(info.piece_size(p), Ordering::Relaxed) + info.piece_size(p);
@@ -537,7 +571,8 @@ pub async fn receive_from(
         let (info, backend, events, store) = (info.clone(), backend.clone(), events.clone(), store.clone());
         let (dests, others, parts) = (dests.clone(), others.clone(), parts.clone());
         tokio::task::spawn_blocking(move || {
-            check(
+            let cache = HashCache::open();
+            let checked = check(
                 &info,
                 &backend,
                 &dests,
@@ -546,7 +581,12 @@ pub async fn receive_from(
                 &record,
                 store.as_ref(),
                 &events,
-            )
+                cache.as_ref().map(|c| c as &dyn PieceCache),
+            );
+            if let Some(c) = &cache {
+                c.flush();
+            }
+            checked
         })
         .await??
     };
@@ -1037,5 +1077,88 @@ mod tests {
             vec![(1, 70_000 - 64 * 1024), (2, 50_000)]
         );
         assert!(partial_bytes(&info, &[]).is_empty());
+    }
+
+    #[derive(Default)]
+    struct Counting {
+        known: Mutex<std::collections::HashMap<[u8; 32], [u8; 20]>>,
+        hits: AtomicUsize,
+    }
+
+    impl PieceCache for Counting {
+        fn get(&self, key: &[u8; 32]) -> Option<[u8; 20]> {
+            let h = self.known.lock().unwrap().get(key).copied();
+            if h.is_some() {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+            }
+            h
+        }
+
+        fn put(&self, key: [u8; 32], hash: [u8; 20]) {
+            self.known.lock().unwrap().insert(key, hash);
+        }
+    }
+
+    struct Bytes(Vec<u8>);
+
+    impl create::Source for Bytes {
+        fn read_at(&self, _file: usize, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            buf.copy_from_slice(&self.0[offset as usize..offset as usize + buf.len()]);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_second_check_of_an_unchanged_file_reads_nothing() {
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let file = SourceFile {
+            path: vec!["a".into()],
+            length: data.len() as u64,
+            executable: false,
+            mtime: None,
+            identity: None,
+        };
+        let mut opts = Options::new("t");
+        opts.piece_length = Some(64 * 1024);
+        let info = Arc::new(
+            create::build(&[file], &opts, &Bytes(data.clone()), None, &Progress::default())
+                .unwrap()
+                .info,
+        );
+        let f = info.files.iter().position(|f| !f.attr.pad).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), &data).unwrap();
+        let backend = Arc::new(Local::new(dir.path().to_path_buf()));
+        let mut dests = vec![None; info.files.len()];
+        let mut parts = vec![None; info.files.len()];
+        dests[f] = Some(RelPath::new("a").unwrap());
+        parts[f] = Some(RelPath::new("a.part").unwrap());
+        let others = vec![None; info.files.len()];
+        let (events, _rx) = mpsc::unbounded_channel();
+        let cache = Counting::default();
+        let run = || {
+            check(
+                &info,
+                &backend,
+                &dests,
+                &others,
+                &parts,
+                &Record::default(),
+                None,
+                &events,
+                Some(&cache),
+            )
+            .unwrap()
+        };
+
+        let first = run();
+        let n = info.num_pieces() as usize;
+        assert_eq!(first.have.ones().count(), n);
+        assert_eq!(cache.hits.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.known.lock().unwrap().len(), n);
+
+        let second = run();
+        assert_eq!(second.have.ones().count(), n);
+        assert_eq!(cache.hits.load(Ordering::Relaxed), n);
     }
 }
