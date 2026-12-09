@@ -20,6 +20,9 @@ use crate::filter::Filter;
 /// Changes closer together than this are taken as one.
 const SETTLE: Duration = Duration::from_millis(300);
 
+/// How often a removed source is looked for again.
+const REAPPEAR: Duration = Duration::from_secs(1);
+
 /// How often a tree the native watcher cannot cover is rescanned.
 /// `MZA_WATCH_POLL` (seconds) forces rescanning at that interval, for
 /// tests.
@@ -43,6 +46,11 @@ pub struct Watcher {
     file: Option<std::ffi::OsString>,
     mode: RecursiveMode,
     filter: Filter,
+    /// The directory watched, as first found: when the path names another
+    /// one (removed and made again), the watch is on the wrong directory.
+    found: Option<Identity>,
+    /// The rescan interval `MZA_WATCH_POLL` forces.
+    forced: Option<Duration>,
     /// Rescanning rather than notified of changes.
     polling: bool,
     /// Why rescanning started, until it has been said.
@@ -78,18 +86,8 @@ impl Watcher {
             )
         };
         let (tx, rx) = mpsc::unbounded_channel();
-        let native = match forced {
-            Some(_) => Err("MZA_WATCH_POLL is set".to_string()),
-            None => native(&root, mode, &tx).map_err(|e| why(&e)),
-        };
-        let (inner, notice): (Box<dyn notify::Watcher + Send>, _) = match native {
-            Ok(w) => (Box::new(w), None),
-            Err(why) => {
-                let every = forced.unwrap_or(POLL);
-                let w = poller(&root, mode, &tx, every)?;
-                (Box::new(w), Some(notice(&root, &why, every)))
-            }
-        };
+        let found = identity(&root);
+        let (inner, notice) = start(&root, mode, &tx, forced)?;
         Ok(Watcher {
             _inner: inner,
             tx,
@@ -98,6 +96,8 @@ impl Watcher {
             file,
             mode,
             filter,
+            found,
+            forced,
             polling: notice.is_some(),
             notice,
         })
@@ -111,6 +111,9 @@ impl Watcher {
     /// Waits for a change a copy would carry, then for changes to stop
     /// arriving for a moment, so a burst of them is one copy.
     pub async fn changed(&mut self) -> anyhow::Result<()> {
+        if self.found.is_none() || identity(&self.root) != self.found {
+            return self.rewatch().await;
+        }
         loop {
             let m = self.rx.recv().await.context("watching for changes stopped")?;
             if self.counts(m).await? {
@@ -123,15 +126,45 @@ impl Watcher {
                     self.counts(m).await?;
                 }
                 Ok(None) => anyhow::bail!("watching for changes stopped"),
-                Err(_) => return Ok(()),
+                Err(_) => break,
             }
         }
+        // The watched directory was removed, and perhaps made again: the
+        // next wait watches the path afresh.
+        if identity(&self.root) != self.found {
+            self.found = None;
+        }
+        Ok(())
+    }
+
+    /// Waits for the watched directory to exist again, then watches it
+    /// afresh. What is in it now is a change.
+    async fn rewatch(&mut self) -> anyhow::Result<()> {
+        let found = loop {
+            if let Some(id) = identity(&self.root) {
+                break id;
+            }
+            tokio::time::sleep(REAPPEAR).await;
+        };
+        let (root, mode, tx, forced) = (self.root.clone(), self.mode, self.tx.clone(), self.forced);
+        let (inner, notice) = tokio::task::spawn_blocking(move || start(&root, mode, &tx, forced)).await??;
+        self._inner = inner;
+        self.found = Some(found);
+        self.polling = notice.is_some();
+        if notice.is_some() {
+            self.notice = notice;
+        }
+        // Events from the old directory's watcher say nothing more.
+        while self.rx.try_recv().is_ok() {}
+        Ok(())
     }
 
     /// Whether `m` is a change worth a copy, falling back to rescanning
     /// when the native watcher fails.
     async fn counts(&mut self, m: Msg) -> anyhow::Result<bool> {
         Ok(match m {
+            // The watched directory itself, removed perhaps.
+            Msg::Path(p) if p == self.root => true,
             Msg::Path(p) => self.wanted(&p),
             Msg::Rescan => true,
             // A rescan that cannot read part of the tree says so each time.
@@ -167,6 +200,48 @@ impl Watcher {
             return true;
         }
         !excluded(&self.filter, rel, p.is_dir())
+    }
+}
+
+/// The native watcher on `root`, or rescanning it when that cannot cover
+/// it, with why.
+fn start(
+    root: &Path,
+    mode: RecursiveMode,
+    tx: &mpsc::UnboundedSender<Msg>,
+    forced: Option<Duration>,
+) -> anyhow::Result<(Box<dyn notify::Watcher + Send>, Option<String>)> {
+    let native = match forced {
+        Some(_) => Err("MZA_WATCH_POLL is set".to_string()),
+        None => native(root, mode, tx).map_err(|e| why(&e)),
+    };
+    Ok(match native {
+        Ok(w) => (Box::new(w), None),
+        Err(why) => {
+            let every = forced.unwrap_or(POLL);
+            let w = poller(root, mode, tx, every)?;
+            (Box::new(w), Some(notice(root, &why, every)))
+        }
+    })
+}
+
+#[cfg(unix)]
+type Identity = (u64, u64);
+#[cfg(not(unix))]
+type Identity = ();
+
+/// Which directory `root` names now, if any.
+fn identity(root: &Path) -> Option<Identity> {
+    let m = std::fs::metadata(root).ok().filter(|m| m.is_dir())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        Some(())
     }
 }
 
@@ -315,6 +390,28 @@ mod tests {
             .unwrap();
         let again = tokio::time::timeout(Duration::from_millis(600), w.changed()).await;
         assert!(again.is_err(), "one burst counted twice");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn watches_a_root_made_again() {
+        let t = tempfile::tempdir().unwrap();
+        let out = t.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let mut w = Watcher::with(&out, filter(&[]), None).unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(800), w.changed()).await;
+        std::fs::remove_dir_all(&out).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), w.changed())
+            .await
+            .expect("the removal was not a change")
+            .unwrap();
+        std::fs::create_dir(&out).unwrap();
+        // The new directory, and anything reported while it was made.
+        while tokio::time::timeout(Duration::from_secs(3), w.changed()).await.is_ok() {}
+        std::fs::write(out.join("new.txt"), b"x").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), w.changed())
+            .await
+            .expect("no change seen in the directory made again")
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
