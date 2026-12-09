@@ -177,6 +177,15 @@ pub struct DirEntry {
 pub trait ReadAt: Send + Sync {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
 
+    /// Fills `buf` from `offset` only if that needs no wait for the disk,
+    /// and says whether it did. On false nothing in `buf` is of use, and the
+    /// read is left to [`ReadAt::read_exact_at`] on a thread that may block,
+    /// which also reports any error.
+    fn read_cached_at(&self, buf: &mut [u8], offset: u64) -> bool {
+        let _ = (buf, offset);
+        false
+    }
+
     fn read_exact_at(&self, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
         while !buf.is_empty() {
             match self.read_at(buf, offset) {
@@ -402,6 +411,12 @@ impl<H: ?Sized> HandleCache<H> {
             g.push((key, h.clone()));
         }
         Ok(h)
+    }
+
+    /// The handle for `key` if it is open already.
+    pub fn get(&self, key: usize) -> Option<Arc<H>> {
+        let g = self.entries.lock().unwrap();
+        g.iter().find(|(k, _)| *k == key).map(|(_, h)| h.clone())
     }
 
     pub fn evict(&self, key: usize) {

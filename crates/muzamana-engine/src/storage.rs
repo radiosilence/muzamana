@@ -9,10 +9,18 @@ use muzamana_backend::{Backend, HandleCache, ReadAt, RelPath, WriteAt};
 use muzamana_torrent::Info;
 
 /// Positioned access to a torrent's concatenated bytes. Called from blocking
-/// threads, several at once.
+/// threads, several at once, except for [`Storage::read_cached`].
 pub trait Storage: Send + Sync + 'static {
     /// Fills `buf` from torrent offset `offset`. Padding reads as zeros.
     fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
+    /// Fills `buf` as [`Storage::read`] does, but only from files already
+    /// open and only if that needs no wait for the disk, and says whether it
+    /// did. Safe to call from an async task, which then needs no hand-off to
+    /// a blocking thread when the data is in memory.
+    fn read_cached(&self, offset: u64, buf: &mut [u8]) -> bool {
+        let _ = (offset, buf);
+        false
+    }
     /// Writes `data` at torrent offset `offset`. Padding is discarded.
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()>;
     /// Writes `blocks`, one after another, at torrent offset `offset`.
@@ -134,6 +142,29 @@ impl ReadAt for WriterAsReader {
 }
 
 impl Storage for FileStorage {
+    fn read_cached(&self, offset: u64, buf: &mut [u8]) -> bool {
+        for span in self.info.spans(offset, buf.len() as u64) {
+            let dst = &mut buf[span.buf_offset as usize..(span.buf_offset + span.len) as usize];
+            if self.paths.read().unwrap()[span.file].is_none() {
+                dst.fill(0);
+                continue;
+            }
+            let filled = if self.writable {
+                self.writers
+                    .get(span.file)
+                    .is_some_and(|w| w.read_cached_at(dst, span.file_offset))
+            } else {
+                self.readers
+                    .get(span.file)
+                    .is_some_and(|r| r.read_cached_at(dst, span.file_offset))
+            };
+            if !filled {
+                return false;
+            }
+        }
+        true
+    }
+
     fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         for span in self.info.spans(offset, buf.len() as u64) {
             let dst = &mut buf[span.buf_offset as usize..(span.buf_offset + span.len) as usize];

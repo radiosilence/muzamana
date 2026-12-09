@@ -144,10 +144,19 @@ struct Run {
 }
 
 impl Run {
+    /// Reads the run here if that needs no wait for the disk, and says
+    /// whether it did; otherwise [`Run::read`] reads it on a blocking thread.
+    fn read_cached(&mut self, storage: &dyn Storage) -> bool {
+        self.data = self.buffers.take(self.len);
+        storage.read_cached(self.at, &mut self.data[..self.len])
+    }
+
     /// Reads the run, and returns the blocks that could not be read, which
     /// are taken out of it.
     fn read(&mut self, storage: &dyn Storage) -> Vec<(BlockRef, io::Error)> {
-        self.data = self.buffers.take(self.len);
+        if self.data.len() < self.len {
+            self.data = self.buffers.take(self.len);
+        }
         if storage.read(self.at, &mut self.data[..self.len]).is_ok() {
             return Vec::new();
         }
@@ -726,12 +735,19 @@ impl Conn {
                 let (run, failed) = {
                     let _permit = t.disk.clone().acquire_owned().await.map_err(|_| closed())?;
                     let storage = t.storage.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let failed = run.read(&*storage);
-                        (run, failed)
-                    })
-                    .await
-                    .map_err(io::Error::other)?
+                    // From memory a run is read here, saving the two thread
+                    // wake-ups of a hand-off; from the disk, on a thread
+                    // that may block.
+                    if run.read_cached(&*storage) {
+                        (run, Vec::new())
+                    } else {
+                        tokio::task::spawn_blocking(move || {
+                            let failed = run.read(&*storage);
+                            (run, failed)
+                        })
+                        .await
+                        .map_err(io::Error::other)?
+                    }
                 };
                 for (b, e) in failed {
                     t.emit(Event::StorageError {
