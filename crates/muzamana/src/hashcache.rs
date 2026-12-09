@@ -15,6 +15,8 @@ use std::sync::Mutex;
 use muzamana_torrent::create::PieceCache;
 
 const MAGIC: &[u8] = b"mza piece hashes 1\n";
+/// The same records, kept under the project's earlier name.
+const LEECH_MAGIC: &[u8] = b"leech piece hashes 1\n";
 const RECORD: usize = 32 + 20;
 /// Past this size the file is rewritten with its newer half.
 const MAX_BYTES: u64 = 16 << 20;
@@ -49,12 +51,18 @@ impl HashCache {
 
     pub fn at(path: PathBuf) -> HashCache {
         let mut known = HashMap::new();
-        if let Ok(bytes) = fs::read(&path)
-            && let Some(body) = bytes.strip_prefix(MAGIC)
-        {
+        if let Ok(bytes) = fs::read(&path) {
+            let current = bytes.strip_prefix(MAGIC);
+            let body = current.or_else(|| bytes.strip_prefix(LEECH_MAGIC)).unwrap_or_default();
             let mut records: Vec<&[u8; RECORD]> = body.as_chunks::<RECORD>().0.iter().collect();
-            if bytes.len() as u64 > MAX_BYTES {
+            let over = bytes.len() as u64 > MAX_BYTES;
+            if over {
                 records.drain(..records.len() / 2);
+            }
+            // A file under the earlier header is brought up to date, and one
+            // under neither is replaced: appended to, it would grow without
+            // ever being read.
+            if over || current.is_none() {
                 let mut out = MAGIC.to_vec();
                 records.iter().for_each(|r| out.extend_from_slice(*r));
                 let tmp = path.with_extension("tmp");
@@ -129,5 +137,34 @@ mod tests {
         c.put([5; 32], [6; 20]);
         c.flush();
         assert_eq!(fs::metadata(&path).unwrap().len() as usize, MAGIC.len() + 3 * RECORD);
+    }
+
+    #[test]
+    fn takes_over_a_cache_from_before_the_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pieces");
+        let mut old = LEECH_MAGIC.to_vec();
+        old.extend_from_slice(&[1; 32]);
+        old.extend_from_slice(&[2; 20]);
+        fs::write(&path, &old).unwrap();
+        let c = HashCache::at(path.clone());
+        assert_eq!(c.get(&[1; 32]), Some([2; 20]));
+        c.put([3; 32], [4; 20]);
+        c.flush();
+        let bytes = fs::read(&path).unwrap();
+        assert!(bytes.starts_with(MAGIC));
+        assert_eq!(bytes.len(), MAGIC.len() + 2 * RECORD);
+    }
+
+    #[test]
+    fn replaces_a_file_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pieces");
+        fs::write(&path, b"not a cache at all").unwrap();
+        let c = HashCache::at(path.clone());
+        c.put([1; 32], [2; 20]);
+        c.flush();
+        let c = HashCache::at(path.clone());
+        assert_eq!(c.get(&[1; 32]), Some([2; 20]));
     }
 }
