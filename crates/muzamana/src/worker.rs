@@ -34,12 +34,20 @@ pub struct Worker {
     state: Mutex<State>,
     /// The source `watch` watches. Kept through `stop`, which ends a copy
     /// but not the watch between copies.
-    watching: std::sync::Mutex<Option<Watching>>,
+    watching: Watches,
 }
+
+/// Where a worker keeps the source it watches. A local source's watch is
+/// kept across the links of a `--watch`, each with a worker of its own, by
+/// giving them the same one: watching a large tree takes a while to start.
+pub type Watches = Arc<std::sync::Mutex<Option<Watching>>>;
 
 /// A source being watched, its watcher running on a task of its own so
 /// that changes are counted whether or not anyone is asking.
-struct Watching {
+#[derive(Debug)]
+pub struct Watching {
+    /// What is watched: the path and what is left out.
+    what: (PathBuf, FilterSpec),
     seen: tokio::sync::watch::Receiver<Seen>,
     task: tokio::task::AbortHandle,
 }
@@ -109,12 +117,17 @@ fn threads() -> usize {
 
 impl Worker {
     pub fn new(events: mpsc::UnboundedSender<Event>) -> Worker {
+        Worker::sharing(events, Watches::default())
+    }
+
+    /// A worker keeping the source it watches in `watching`.
+    pub fn sharing(events: mpsc::UnboundedSender<Event>, watching: Watches) -> Worker {
         Worker {
             identity: tokio::sync::OnceCell::new(),
             making: std::sync::Mutex::new(Some(tokio::task::spawn_blocking(make_identity))),
             events,
             state: Mutex::new(State::default()),
-            watching: std::sync::Mutex::new(None),
+            watching,
         }
     }
 
@@ -314,9 +327,21 @@ impl Worker {
         tx
     }
 
-    async fn watch(&self, path: &str, filter: &FilterSpec) -> anyhow::Result<Value> {
-        let filter = Filter::new(filter)?;
+    async fn watch(&self, path: &str, spec: &FilterSpec) -> anyhow::Result<Value> {
+        let filter = Filter::new(spec)?;
         let path = expand(path);
+        let what = (path.clone(), spec.clone());
+        if let Some(w) = self.watching.lock().unwrap().as_ref()
+            && w.what == what
+        {
+            let seen = w.seen.borrow();
+            if seen.stopped.is_none() {
+                return reply(Changes {
+                    count: seen.count,
+                    notice: None,
+                });
+            }
+        }
         let mut w = tokio::task::spawn_blocking(move || crate::watch::Watcher::new(&path, filter)).await??;
         let notice = w.notice();
         let (tx, seen) = tokio::sync::watch::channel(Seen::default());
@@ -340,7 +365,7 @@ impl Worker {
             }
         })
         .abort_handle();
-        *self.watching.lock().unwrap() = Some(Watching { seen, task });
+        *self.watching.lock().unwrap() = Some(Watching { what, seen, task });
         reply(Changes { count: 0, notice })
     }
 
@@ -497,6 +522,35 @@ fn list(path: &Path) -> io::Result<Vec<ListEntry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_outlives_the_worker_that_started_it() {
+        let t = tempfile::tempdir().unwrap();
+        let watches = Watches::default();
+        let watch = || Request::Watch {
+            path: t.path().to_string_lossy().into_owned(),
+            filter: FilterSpec::default(),
+        };
+        let changed = |after| Request::Changed { after, now: false };
+        let first = Worker::sharing(mpsc::unbounded_channel().0, watches.clone());
+        first.handle(watch()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        let before: Changes =
+            serde_json::from_value(first.handle(Request::Changed { after: 0, now: true }).await.unwrap()).unwrap();
+        drop(first);
+        // Made while no worker is there: the kept watch counts it.
+        std::fs::write(t.path().join("new.txt"), b"x").unwrap();
+        let second = Worker::sharing(mpsc::unbounded_channel().0, watches.clone());
+        second.handle(watch()).await.unwrap();
+        let after: Changes = serde_json::from_value(
+            tokio::time::timeout(std::time::Duration::from_secs(5), second.handle(changed(before.count)))
+                .await
+                .expect("the change was not counted")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(after.count > before.count);
+    }
 
     #[test]
     fn fingerprints_round_trip() {

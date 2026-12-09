@@ -528,6 +528,7 @@ async fn copy(a: CopyArgs) -> ExitCode {
         retries: a.retries,
         stall: Duration::from_secs(a.net.stall.max(5)),
         watch: false,
+        watches: None,
     };
     if a.watch {
         return watching(&src, &dst, &opts, style, a.out.verbose)
@@ -563,6 +564,7 @@ async fn watching(
 ) -> anyhow::Result<ExitCode> {
     let mut opts = opts.clone();
     opts.watch = true;
+    opts.watches = Some(Default::default());
     // Notes about a host's connection come between copies as well as
     // during them: they go to whichever display is current.
     let current: std::sync::Arc<std::sync::Mutex<sync::Reporter>> =

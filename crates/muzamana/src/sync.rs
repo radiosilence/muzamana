@@ -38,7 +38,7 @@ use crate::proto::{
 };
 use crate::remote::{Endpoint, Lost, Ssh};
 use crate::routes;
-use crate::worker::Worker;
+use crate::worker::{Watches, Worker};
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -77,6 +77,9 @@ pub struct Options {
     /// `--watch`: the source's end watches it for changes from the moment
     /// a [`Link`] is opened.
     pub watch: bool,
+    /// Where a local source's watch is kept between links, so that a link
+    /// made again finds it running.
+    pub watches: Option<Watches>,
 }
 
 impl Default for Options {
@@ -101,6 +104,7 @@ impl Default for Options {
             retries: None,
             stall: Duration::from_secs(120),
             watch: false,
+            watches: None,
         }
     }
 }
@@ -623,7 +627,10 @@ async fn open(
         }
     });
     match loc {
-        Location::Local(_) => Ok(Endpoint::Local(Box::new(Worker::new(tx)))),
+        Location::Local(_) => {
+            let watches = opts.watches.clone().filter(|_| side == Side::Src).unwrap_or_default();
+            Ok(Endpoint::Local(Box::new(Worker::sharing(tx, watches))))
+        }
         Location::Remote { host, .. } => {
             let mut ssh = Ssh::new(&opts.rsh, host, opts.remote_mza.clone());
             ssh.keep = opts.keep_remote;
