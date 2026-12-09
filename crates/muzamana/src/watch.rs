@@ -41,7 +41,10 @@ pub struct Watcher {
     _inner: Box<dyn notify::Watcher + Send>,
     tx: mpsc::UnboundedSender<Msg>,
     rx: mpsc::UnboundedReceiver<Msg>,
-    /// The source directory, or for one file the directory holding it.
+    /// The source directory, or for one file the directory holding it, as
+    /// named: through a symbolic link, say, which may later lead elsewhere.
+    given: PathBuf,
+    /// Where `given` led when it was last watched.
     root: PathBuf,
     /// For one file, its name.
     file: Option<std::ffi::OsString>,
@@ -71,28 +74,37 @@ impl Watcher {
     }
 
     fn with(src: &Path, filter: Filter, forced: Option<Duration>) -> anyhow::Result<Watcher> {
-        let src = src
+        let canonical = src
             .canonicalize()
             .with_context(|| format!("{}: cannot watch", src.display()))?;
-        let (root, file, mode) = if src.is_dir() {
-            (src, None, RecursiveMode::Recursive)
+        let (given, root, file, mode) = if canonical.is_dir() {
+            (src.to_path_buf(), canonical, None, RecursiveMode::Recursive)
         } else {
             // A file is watched through its directory: editors replace a
             // file rather than write to it, which ends a watch on the file.
-            let parent = src.parent().context("watching a file with no directory")?.to_path_buf();
+            let parent = canonical
+                .parent()
+                .context("watching a file with no directory")?
+                .to_path_buf();
+            let given = match src.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => PathBuf::from("."),
+            };
             (
+                given,
                 parent,
-                src.file_name().map(|n| n.to_owned()),
+                canonical.file_name().map(|n| n.to_owned()),
                 RecursiveMode::NonRecursive,
             )
         };
         let (tx, rx) = mpsc::unbounded_channel();
-        let found = identity(&root);
+        let found = identity(&given);
         let (inner, notice) = start(&root, mode, &tx, forced)?;
         Ok(Watcher {
             _inner: inner,
             tx,
             rx,
+            given,
             root,
             file,
             mode,
@@ -112,7 +124,7 @@ impl Watcher {
     /// Waits for a change a copy would carry, then for changes to stop
     /// arriving for a moment, so a burst of them is one copy.
     pub async fn changed(&mut self) -> anyhow::Result<()> {
-        let now = identity(&self.root);
+        let now = identity(&self.given);
         if self.found.is_none() || (now.is_some() && now != self.found) {
             return self.rewatch().await;
         }
@@ -131,35 +143,42 @@ impl Watcher {
                     }
                 }
                 _ = look.tick() => {
-                    if identity(&self.root) != self.found {
+                    if identity(&self.given) != self.found {
                         self.found = None;
                         return Ok(());
                     }
                 }
             }
         }
+        self.settle().await?;
+        // The watched directory was removed, and perhaps made again: the
+        // next wait watches the path afresh.
+        if identity(&self.given) != self.found {
+            self.found = None;
+        }
+        Ok(())
+    }
+
+    /// Waits for changes to stop arriving for a moment.
+    async fn settle(&mut self) -> anyhow::Result<()> {
         loop {
             match tokio::time::timeout(SETTLE, self.rx.recv()).await {
                 Ok(Some(m)) => {
                     self.counts(m).await?;
                 }
                 Ok(None) => anyhow::bail!("watching for changes stopped"),
-                Err(_) => break,
+                Err(_) => return Ok(()),
             }
         }
-        // The watched directory was removed, and perhaps made again: the
-        // next wait watches the path afresh.
-        if identity(&self.root) != self.found {
-            self.found = None;
-        }
-        Ok(())
     }
 
     /// Waits for the watched directory to exist again, then watches it
-    /// afresh. What is in it now is a change.
+    /// afresh. What is in it now is a change, taken once it settles: it
+    /// may still be being filled.
     async fn rewatch(&mut self) -> anyhow::Result<()> {
         let found = loop {
-            if let Some(id) = identity(&self.root) {
+            if let (Some(id), Ok(root)) = (identity(&self.given), self.given.canonicalize()) {
+                self.root = root;
                 break id;
             }
             tokio::time::sleep(REAPPEAR).await;
@@ -174,15 +193,13 @@ impl Watcher {
         }
         // Events from the old directory's watcher say nothing more.
         while self.rx.try_recv().is_ok() {}
-        Ok(())
+        self.settle().await
     }
 
     /// Whether `m` is a change worth a copy, falling back to rescanning
     /// when the native watcher fails.
     async fn counts(&mut self, m: Msg) -> anyhow::Result<bool> {
         Ok(match m {
-            // The watched directory itself, removed perhaps.
-            Msg::Path(p) if p == self.root => true,
             Msg::Path(p) => self.wanted(&p),
             Msg::Rescan => true,
             // A rescan that cannot read part of the tree says so each time.
@@ -422,13 +439,50 @@ mod tests {
             .await
             .expect("the removal was not a change")
             .unwrap();
-        std::fs::create_dir(&out).unwrap();
-        // The new directory, and anything reported while it was made.
-        while tokio::time::timeout(Duration::from_secs(3), w.changed()).await.is_ok() {}
+        // Made again and filled for a while, as a build does: one change.
+        let filling = {
+            let out = out.clone();
+            std::thread::spawn(move || {
+                std::fs::create_dir(&out).unwrap();
+                for i in 0..8 {
+                    std::fs::write(out.join(format!("f{i}")), b"x").unwrap();
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(8), w.changed())
+            .await
+            .expect("the directory made again was not a change")
+            .unwrap();
+        filling.join().unwrap();
+        let quiet = tokio::time::timeout(Duration::from_millis(800), w.changed()).await;
+        assert!(quiet.is_err(), "filling the directory made again counted twice");
         std::fs::write(out.join("new.txt"), b"x").unwrap();
         tokio::time::timeout(Duration::from_secs(5), w.changed())
             .await
             .expect("no change seen in the directory made again")
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn follows_a_link_to_the_root_when_it_moves() {
+        let t = tempfile::tempdir().unwrap();
+        let (v1, v2, current) = (t.path().join("v1"), t.path().join("v2"), t.path().join("current"));
+        std::fs::create_dir(&v1).unwrap();
+        std::os::unix::fs::symlink(&v1, &current).unwrap();
+        let mut w = Watcher::with(&current, filter(&[]), None).unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(800), w.changed()).await;
+        std::fs::create_dir(&v2).unwrap();
+        let next = t.path().join("next");
+        std::os::unix::fs::symlink(&v2, &next).unwrap();
+        std::fs::rename(&next, &current).unwrap();
+        std::fs::remove_dir_all(&v1).unwrap();
+        while tokio::time::timeout(Duration::from_secs(3), w.changed()).await.is_ok() {}
+        std::fs::write(v2.join("new.txt"), b"x").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), w.changed())
+            .await
+            .expect("no change seen where the link leads now")
             .unwrap();
     }
 
