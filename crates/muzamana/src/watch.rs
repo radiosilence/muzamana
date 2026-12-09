@@ -112,8 +112,14 @@ impl Watcher {
     /// Waits for a change a copy would carry, then for changes to stop
     /// arriving for a moment, so a burst of them is one copy.
     pub async fn changed(&mut self) -> anyhow::Result<()> {
-        if self.found.is_none() || identity(&self.root) != self.found {
+        let now = identity(&self.root);
+        if self.found.is_none() || (now.is_some() && now != self.found) {
             return self.rewatch().await;
+        }
+        // Removed since the last wait: that is the change.
+        if now.is_none() {
+            self.found = None;
+            return Ok(());
         }
         let mut look = tokio::time::interval(REAPPEAR);
         look.tick().await;
