@@ -674,20 +674,9 @@ impl Remote {
             let _ = tokio::time::timeout(Duration::from_secs(5), self.call(Request::Bye)).await;
         }
         self.writer.lock().await.take();
-        let wait = async {
-            loop {
-                let done = match self.child.lock().unwrap().as_mut() {
-                    Some(c) => !matches!(c.try_wait(), Ok(None)),
-                    None => true,
-                };
-                if done {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        };
-        if tokio::time::timeout(Duration::from_secs(3), wait).await.is_err()
-            && let Some(c) = self.child.lock().unwrap().as_mut()
+        let child = self.child.lock().unwrap().take();
+        if let Some(mut c) = child
+            && tokio::time::timeout(Duration::from_secs(3), c.wait()).await.is_err()
         {
             let _ = c.start_kill();
         }
