@@ -165,6 +165,9 @@ pub(crate) enum Cmd {
     Cancel(BlockRef),
     Choke(bool),
     NotInterested,
+    /// A piece was verified, which may make room for new pieces in progress:
+    /// ask for more if the queue has room.
+    Fill,
 }
 
 pub(crate) struct PeerEntry {
@@ -580,6 +583,9 @@ impl TorrentShared {
             for p in s.peers.values() {
                 if !p.bits.get(piece) {
                     let _ = p.tx.send(Cmd::Have(piece));
+                }
+                if !complete {
+                    let _ = p.tx.send(Cmd::Fill);
                 }
                 if complete {
                     let _ = p.tx.send(Cmd::NotInterested);

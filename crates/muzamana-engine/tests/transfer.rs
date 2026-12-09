@@ -63,13 +63,14 @@ fn seed(session: &Session, info: &Arc<Info>, data: &[u8]) -> Torrent {
     ))
 }
 
-/// Memory storage that takes a while to read, so a transfer lasts long
-/// enough for every connection to it to open.
+/// Memory storage whose reads each take 40 ms, so that a transfer lasts
+/// long enough for the receiver to open its other connections: the sender
+/// reads up to 256 KiB at a time, several at once.
 struct Slow(MemStorage);
 
 impl muzamana_engine::Storage for Slow {
     fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(40));
         self.0.read(offset, buf)
     }
 

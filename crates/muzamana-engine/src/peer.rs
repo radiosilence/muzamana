@@ -913,6 +913,7 @@ impl Conn {
                 }
             }
             Cmd::Choke(choke) => self.set_choke(choke)?,
+            Cmd::Fill => self.fill_requests()?,
             Cmd::NotInterested => {
                 if self.am_interested {
                     self.set_interested(false)?;
