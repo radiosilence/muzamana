@@ -1,0 +1,1 @@
+- **A local source keeps its watcher when the link to the host is made again.** Under `--watch`, reconnecting to the destination reuses the running watcher instead of setting up a watch over the whole tree again.

@@ -1,0 +1,1 @@
+- **A watched source directory that is removed and made again stays watched.** Under `--watch`, removing the source root counts as a change, and the directory is watched afresh once it exists again, so a build that empties its output with `rm -rf out && mkdir out` no longer leaves the watch idle.
