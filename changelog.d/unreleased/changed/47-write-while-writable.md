@@ -1,0 +1,1 @@
+- **One connection keeps up on fast, long paths.** The sender writes only while the kernel reports its socket writable, as ssh, rsync and nc do, rather than until the send buffer is full. Where BBR's start-up window was larger than the buffer, the excess queued at the bottleneck until packets dropped.
