@@ -1,0 +1,1 @@
+- **The measured speed is remeasured for this release.** The loopback table in the README is rerun on the current code, and the comparison with 0.3.1 is removed.
