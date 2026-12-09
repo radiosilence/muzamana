@@ -48,6 +48,9 @@ pub struct Watcher {
     root: PathBuf,
     /// For one file, its name.
     file: Option<std::ffi::OsString>,
+    /// For one file, its path as named, which may be a link to a file in
+    /// another directory.
+    named: Option<PathBuf>,
     mode: RecursiveMode,
     filter: Filter,
     /// The directory watched, as first found: when the path names another
@@ -97,6 +100,7 @@ impl Watcher {
                 RecursiveMode::NonRecursive,
             )
         };
+        let named = file.is_some().then(|| src.to_path_buf());
         let (tx, rx) = mpsc::unbounded_channel();
         let found = identity(&given);
         let (inner, notice) = start(&root, mode, &tx, forced)?;
@@ -107,6 +111,7 @@ impl Watcher {
             given,
             root,
             file,
+            named,
             mode,
             filter,
             found,
@@ -178,8 +183,19 @@ impl Watcher {
     async fn rewatch(&mut self) -> anyhow::Result<()> {
         let found = loop {
             if let (Some(id), Ok(root)) = (identity(&self.given), self.given.canonicalize()) {
-                self.root = root;
-                break id;
+                let Some(named) = &self.named else {
+                    self.root = root;
+                    break id;
+                };
+                // A file is watched where it leads, through a link perhaps,
+                // so it waits for the file as well as its directory.
+                if let Ok(target) = named.canonicalize()
+                    && let (Some(parent), Some(name)) = (target.parent(), target.file_name())
+                {
+                    self.root = parent.to_path_buf();
+                    self.file = Some(name.to_owned());
+                    break id;
+                }
             }
             tokio::time::sleep(REAPPEAR).await;
         };
@@ -483,6 +499,30 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), w.changed())
             .await
             .expect("no change seen where the link leads now")
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn follows_a_linked_file_when_its_directory_is_made_again() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        std::fs::write(b.join("f"), b"x").unwrap();
+        std::os::unix::fs::symlink(b.join("f"), a.join("f")).unwrap();
+        let mut w = Watcher::with(&a.join("f"), filter(&[]), None).unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(800), w.changed()).await;
+        std::fs::remove_dir_all(&a).unwrap();
+        std::fs::create_dir(&a).unwrap();
+        // Long enough for a rewatch to look while the link is missing.
+        let _ = tokio::time::timeout(Duration::from_millis(1500), w.changed()).await;
+        std::os::unix::fs::symlink(b.join("f"), a.join("f")).unwrap();
+        while tokio::time::timeout(Duration::from_secs(3), w.changed()).await.is_ok() {}
+        std::fs::write(b.join("f"), b"y").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), w.changed())
+            .await
+            .expect("no change seen in the file the link leads to")
             .unwrap();
     }
 
