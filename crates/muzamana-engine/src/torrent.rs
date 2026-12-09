@@ -524,10 +524,13 @@ impl TorrentShared {
     }
 
     /// Every block of `piece` has arrived: checks it against its hash and,
-    /// if it matches, writes it whole. `_buffered` is held until then.
-    pub(crate) fn piece_received(self: &Arc<Self>, piece: u32, blocks: Vec<Bytes>, _buffered: OwnedSemaphorePermit) {
+    /// if it matches, writes it whole. `buffered` is held until then.
+    pub(crate) fn piece_received(self: &Arc<Self>, piece: u32, blocks: Vec<Bytes>, buffered: OwnedSemaphorePermit) {
         let t = self.clone();
         tokio::spawn(async move {
+            // Held until the piece is written or dropped: a parameter the
+            // task does not name would be released when this returns.
+            let _buffered = buffered;
             let Ok(_permit) = t.hashing.clone().acquire_owned().await else {
                 return;
             };

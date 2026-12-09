@@ -70,6 +70,12 @@ pub enum BlockOutcome {
     Unexpected,
 }
 
+/// Most bytes of pieces in progress across every connection. Their blocks
+/// are held in memory until the piece is complete, so without a bound a
+/// swarm of many peers and large pieces could hold gigabytes. A path of
+/// 1 Gbit/s and 500 ms round trips has about this much in flight.
+const MAX_IN_PROGRESS: u64 = 64 << 20;
+
 pub struct Picker {
     info: Arc<Info>,
     have: Bitfield,
@@ -80,6 +86,9 @@ pub struct Picker {
     order: Order,
     /// Bytes in each block but a piece's last.
     block: u32,
+    /// Bytes of the pieces in progress, whose blocks are held in memory
+    /// until each is complete.
+    in_progress: u64,
     cursor: u32,
     /// Wanted pieces neither had nor in progress.
     unstarted: u32,
@@ -101,6 +110,7 @@ impl Picker {
             partial: BTreeMap::new(),
             order,
             block,
+            in_progress: 0,
             cursor: 0,
         }
     }
@@ -126,8 +136,9 @@ impl Picker {
         }
         self.unwanted.set(piece);
         self.missing -= 1;
-        if self.partial.remove(&piece).is_none() {
-            self.unstarted -= 1;
+        match self.partial.remove(&piece) {
+            Some(_) => self.in_progress -= self.info.piece_size(piece),
+            None => self.unstarted -= 1,
         }
     }
 
@@ -215,7 +226,10 @@ impl Picker {
             take_free(piece, p, conn, now, max - (out.len() - start), out, self.block);
         }
 
-        while !full(out) {
+        // Received blocks stay in memory until their piece is complete, so a
+        // new piece is started only while those in progress fit the bound.
+        // One is always allowed, whatever its size.
+        while !full(out) && (self.partial.is_empty() || self.in_progress < MAX_IN_PROGRESS) {
             let Some(piece) = self.next_new(peer) else { break };
             let end = self.travels(piece);
             let payload_blocks = end.div_ceil(self.block);
@@ -235,6 +249,7 @@ impl Picker {
             self.unstarted -= 1;
             take_free(piece, &mut p, conn, now, max - (out.len() - start), out, self.block);
             self.partial.insert(piece, p);
+            self.in_progress += self.info.piece_size(piece);
         }
 
         if full(out) {
@@ -350,8 +365,11 @@ impl Picker {
     /// connections that sent it are returned.
     pub fn on_verified(&mut self, piece: u32, ok: bool) -> Vec<ConnId> {
         if ok {
-            if self.partial.remove(&piece).is_some() && !self.unwanted.get(piece) {
-                self.missing -= 1;
+            if self.partial.remove(&piece).is_some() {
+                self.in_progress -= self.info.piece_size(piece);
+                if !self.unwanted.get(piece) {
+                    self.missing -= 1;
+                }
             }
             self.have.set(piece);
             return Vec::new();
@@ -723,5 +741,38 @@ mod tests {
             p.on_block(1, out[2], Bytes::from(vec![0; out[2].len as usize])),
             BlockOutcome::Accepted { .. }
         ));
+    }
+
+    #[test]
+    fn pieces_in_progress_are_bounded() {
+        const PIECE: u64 = 16 << 20;
+        let pieces = 8;
+        let mut p = Picker::new(
+            info(pieces * PIECE, PIECE),
+            Bitfield::new(pieces as u32),
+            Order::Sequential,
+            MAX_BLOCK,
+        );
+        let all = Bitfield::full(pieces as u32);
+        let mut out = Vec::new();
+        p.pick(1, &all, 100_000, Instant::now(), SECOND * 100, &mut out);
+        let started = (MAX_IN_PROGRESS / PIECE) as usize;
+        assert_eq!(p.partial_count(), started);
+        assert_eq!(out.len(), started * (PIECE / MAX_BLOCK as u64) as usize);
+        // Nothing more until one is done.
+        let mut more = Vec::new();
+        p.pick(2, &all, 100_000, Instant::now(), SECOND * 100, &mut more);
+        assert!(more.iter().all(|b| (b.piece as usize) < started));
+        p.on_verified(0, true);
+        more.clear();
+        p.pick(2, &all, 100_000, Instant::now(), SECOND * 100, &mut more);
+        assert!(more.iter().any(|b| b.piece as usize == started));
+
+        // The largest piece a torrent may have still starts, alone.
+        let big = muzamana_torrent::info::MAX_PIECE_LENGTH;
+        let mut p = Picker::new(info(2 * big, big), Bitfield::new(2), Order::Sequential, MAX_BLOCK);
+        out.clear();
+        p.pick(1, &Bitfield::full(2), 100_000, Instant::now(), SECOND * 100, &mut out);
+        assert_eq!(p.partial_count(), 1);
     }
 }

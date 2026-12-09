@@ -88,23 +88,43 @@ struct Pipeline {
 #[derive(Default)]
 struct Pending {
     bytes: usize,
-    /// How many times each block is in the pipeline, and whether the peer
-    /// has cancelled it since: a cancel reaches every block not yet written.
-    blocks: HashMap<BlockRef, (u32, bool)>,
+    /// How many times each block is in the pipeline, and how many of those,
+    /// the oldest, the peer has cancelled: a cancel reaches every copy not
+    /// yet written, and a request after it is answered.
+    blocks: HashMap<BlockRef, (u32, u32)>,
 }
 
 impl Pending {
+    fn add(&mut self, b: BlockRef) {
+        self.blocks.entry(b).or_insert((0, 0)).0 += 1;
+    }
+
     fn remove(&mut self, b: BlockRef) {
         if let Some(e) = self.blocks.get_mut(&b) {
             e.0 -= 1;
+            e.1 = e.1.min(e.0);
             if e.0 == 0 {
                 self.blocks.remove(&b);
             }
         }
     }
 
-    fn cancelled(&self, b: BlockRef) -> bool {
-        self.blocks.get(&b).is_some_and(|e| e.1)
+    fn cancel(&mut self, b: BlockRef) {
+        if let Some(e) = self.blocks.get_mut(&b) {
+            e.1 = e.0;
+        }
+    }
+
+    /// Whether the next copy of `b` to be written was cancelled. Copies are
+    /// written oldest first, so a cancelled one is skipped once.
+    fn take_cancelled(&mut self, b: BlockRef) -> bool {
+        match self.blocks.get_mut(&b) {
+            Some(e) if e.1 > 0 => {
+                e.1 -= 1;
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -395,10 +415,15 @@ impl Writer {
                 // Nothing is sent after a choke, and a fast peer is told its
                 // requests were dropped.
                 let choked = self.choking.load(Ordering::Relaxed);
-                let p = self.pipeline.state.lock().unwrap();
+                let mut p = self.pipeline.state.lock().unwrap();
                 for (i, run) in runs.iter().enumerate() {
                     for &(b, off) in &run.blocks {
-                        if p.cancelled(b) {
+                        if p.take_cancelled(b) {
+                            // A fast peer expects a request to be answered
+                            // by its piece or a reject (BEP 6).
+                            if self.fast {
+                                Codec.encode(Message::Reject(b), &mut buf)?;
+                            }
                             continue;
                         }
                         if !choked {
@@ -649,10 +674,14 @@ impl Conn {
             }
             Message::Request(b) => self.on_request(b)?,
             Message::Cancel(b) => {
+                let queued = self.uploads_queued.len();
                 self.uploads_queued.retain(|q| *q != b);
-                if let Some(e) = self.pipeline.state.lock().unwrap().blocks.get_mut(&b) {
-                    e.1 = true;
+                if self.fast {
+                    for _ in self.uploads_queued.len()..queued {
+                        self.send(Message::Reject(b))?;
+                    }
                 }
+                self.pipeline.state.lock().unwrap().cancel(b);
             }
             Message::Reject(b) => {
                 if self.outstanding.remove(&b).is_some() {
@@ -720,7 +749,7 @@ impl Conn {
                     break;
                 }
                 self.uploads_queued.pop_front();
-                p.blocks.entry(b).or_insert((0, false)).0 += 1;
+                p.add(b);
                 run.blocks.push((b, run.len));
                 run.len += b.len as usize;
             }
@@ -983,5 +1012,38 @@ impl Conn {
         }
         self.scratch = picked;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+
+    #[test]
+    fn a_cancel_skips_the_copies_before_it_and_not_a_request_after() {
+        let b = BlockRef {
+            piece: 3,
+            offset: 0,
+            len: BLOCK,
+        };
+        let mut p = Pending::default();
+        p.add(b);
+        p.add(b);
+        p.cancel(b);
+        p.add(b);
+        assert!(p.take_cancelled(b));
+        assert!(p.take_cancelled(b));
+        assert!(!p.take_cancelled(b), "the request after the cancel is sent");
+        for _ in 0..3 {
+            p.remove(b);
+        }
+        assert!(p.blocks.is_empty());
+
+        // A copy that failed to read leaves no cancel behind for a later one.
+        p.add(b);
+        p.cancel(b);
+        p.remove(b);
+        p.add(b);
+        assert!(!p.take_cancelled(b));
     }
 }
