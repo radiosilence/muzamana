@@ -20,7 +20,8 @@ use crate::filter::Filter;
 /// Changes closer together than this are taken as one.
 const SETTLE: Duration = Duration::from_millis(300);
 
-/// How often a removed source is looked for again.
+/// How often the watched directory is checked for having been removed or
+/// made again: not every platform reports it.
 const REAPPEAR: Duration = Duration::from_secs(1);
 
 /// How often a tree the native watcher cannot cover is rescanned.
@@ -114,10 +115,21 @@ impl Watcher {
         if self.found.is_none() || identity(&self.root) != self.found {
             return self.rewatch().await;
         }
+        let mut look = tokio::time::interval(REAPPEAR);
+        look.tick().await;
         loop {
-            let m = self.rx.recv().await.context("watching for changes stopped")?;
-            if self.counts(m).await? {
-                break;
+            tokio::select! {
+                m = self.rx.recv() => {
+                    if self.counts(m.context("watching for changes stopped")?).await? {
+                        break;
+                    }
+                }
+                _ = look.tick() => {
+                    if identity(&self.root) != self.found {
+                        self.found = None;
+                        return Ok(());
+                    }
+                }
             }
         }
         loop {
