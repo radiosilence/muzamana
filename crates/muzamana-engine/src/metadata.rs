@@ -8,7 +8,6 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use muzamana_torrent::{Info, InfoHash};
-use sha1::{Digest, Sha1};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::codec::Framed;
@@ -133,7 +132,7 @@ async fn fetch_inner(
     for p in pieces.into_iter().flatten() {
         raw.extend_from_slice(&p);
     }
-    if InfoHash(Sha1::digest(&raw).into()) != hash {
+    if InfoHash::of(&raw) != hash {
         return Err(invalid("metadata does not match the info hash"));
     }
     Info::from_bytes(&raw).map_err(|e| invalid(e.to_string()))

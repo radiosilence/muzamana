@@ -4,17 +4,34 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
+use bytes::Bytes;
 use muzamana_backend::{Backend, HandleCache, ReadAt, RelPath, WriteAt};
 use muzamana_torrent::Info;
-use sha1::{Digest, Sha1};
 
 /// Positioned access to a torrent's concatenated bytes. Called from blocking
-/// threads, several at once.
+/// threads, several at once, except for [`Storage::read_cached`].
 pub trait Storage: Send + Sync + 'static {
     /// Fills `buf` from torrent offset `offset`. Padding reads as zeros.
     fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
+    /// Fills `buf` as [`Storage::read`] does, but only from files already
+    /// open and only if that needs no wait for the disk, and says whether it
+    /// did. Safe to call from an async task, which then needs no hand-off to
+    /// a blocking thread when the data is in memory.
+    fn read_cached(&self, offset: u64, buf: &mut [u8]) -> bool {
+        let _ = (offset, buf);
+        false
+    }
     /// Writes `data` at torrent offset `offset`. Padding is discarded.
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()>;
+    /// Writes `blocks`, one after another, at torrent offset `offset`.
+    fn write_blocks(&self, offset: u64, blocks: &[Bytes]) -> io::Result<()> {
+        let mut offset = offset;
+        for b in blocks {
+            self.write(offset, b)?;
+            offset += b.len() as u64;
+        }
+        Ok(())
+    }
 }
 
 /// Hashes piece `piece` as it currently is in `storage`.
@@ -22,7 +39,7 @@ pub fn hash_piece(storage: &dyn Storage, info: &Info, piece: u32) -> io::Result<
     let range = info.piece_range(piece);
     let mut buf = vec![0u8; (range.end - range.start) as usize];
     storage.read(range.start, &mut buf)?;
-    Ok(Sha1::digest(&buf).into())
+    Ok(muzamana_torrent::sha1(&buf))
 }
 
 /// A torrent's files on a [`Backend`], one path per file. Padding files and
@@ -125,6 +142,29 @@ impl ReadAt for WriterAsReader {
 }
 
 impl Storage for FileStorage {
+    fn read_cached(&self, offset: u64, buf: &mut [u8]) -> bool {
+        for span in self.info.spans(offset, buf.len() as u64) {
+            let dst = &mut buf[span.buf_offset as usize..(span.buf_offset + span.len) as usize];
+            if self.paths.read().unwrap()[span.file].is_none() {
+                dst.fill(0);
+                continue;
+            }
+            let filled = if self.writable {
+                self.writers
+                    .get(span.file)
+                    .is_some_and(|w| w.read_cached_at(dst, span.file_offset))
+            } else {
+                self.readers
+                    .get(span.file)
+                    .is_some_and(|r| r.read_cached_at(dst, span.file_offset))
+            };
+            if !filled {
+                return false;
+            }
+        }
+        true
+    }
+
     fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         for span in self.info.spans(offset, buf.len() as u64) {
             let dst = &mut buf[span.buf_offset as usize..(span.buf_offset + span.len) as usize];
@@ -145,16 +185,40 @@ impl Storage for FileStorage {
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.write_parts(offset, &[data])
+    }
+
+    fn write_blocks(&self, offset: u64, blocks: &[Bytes]) -> io::Result<()> {
+        let parts: Vec<&[u8]> = blocks.iter().map(|b| &b[..]).collect();
+        self.write_parts(offset, &parts)
+    }
+}
+
+impl FileStorage {
+    /// Writes `blocks`, one after another, at torrent offset `offset`, each
+    /// file's share in one call.
+    fn write_parts(&self, offset: u64, blocks: &[&[u8]]) -> io::Result<()> {
         if !self.writable {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "storage is read-only"));
         }
-        for span in self.info.spans(offset, data.len() as u64) {
-            if let Some(w) = self.writer(span.file)? {
-                w.write_all_at(
-                    &data[span.buf_offset as usize..(span.buf_offset + span.len) as usize],
-                    span.file_offset,
-                )?;
+        let len = blocks.iter().map(|b| b.len() as u64).sum();
+        let mut parts: Vec<&[u8]> = Vec::with_capacity(blocks.len() + 1);
+        for span in self.info.spans(offset, len) {
+            let Some(w) = self.writer(span.file)? else {
+                continue;
+            };
+            // The parts of the blocks that fall in this span.
+            let (from, to) = (span.buf_offset, span.buf_offset + span.len);
+            parts.clear();
+            let mut at = 0u64;
+            for b in blocks {
+                let end = at + b.len() as u64;
+                if end > from && at < to {
+                    parts.push(&b[(from.max(at) - at) as usize..(to.min(end) - at) as usize]);
+                }
+                at = end;
             }
+            w.write_all_vectored_at(&parts, span.file_offset)?;
         }
         Ok(())
     }

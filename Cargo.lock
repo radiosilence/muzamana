@@ -901,6 +901,7 @@ dependencies = [
 name = "muzamana-backend"
 version = "0.3.1"
 dependencies = [
+ "libc",
  "serde",
  "sha2",
  "tempfile",
@@ -913,13 +914,13 @@ dependencies = [
  "base64",
  "bytes",
  "futures-util",
+ "libc",
  "mainline",
  "muzamana-backend",
  "muzamana-torrent",
  "rand",
  "rcgen",
  "rustls",
- "sha1",
  "sha2",
  "tempfile",
  "thiserror",
@@ -933,7 +934,7 @@ dependencies = [
 name = "muzamana-torrent"
 version = "0.3.1"
 dependencies = [
- "sha1",
+ "aws-lc-rs",
  "sha2",
  "tempfile",
  "thiserror",
@@ -1371,17 +1372,6 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
-]
-
-[[package]]
-name = "sha1"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
-dependencies = [
- "cfg-if",
- "cpufeatures",
- "digest",
 ]
 
 [[package]]

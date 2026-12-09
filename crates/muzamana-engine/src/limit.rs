@@ -32,6 +32,11 @@ impl RateLimit {
         self.rate as u64
     }
 
+    /// The most bytes let through at once.
+    pub fn burst(&self) -> u64 {
+        self.burst as u64
+    }
+
     fn refill(&self, s: &mut (f64, Instant), now: Instant) {
         let (tokens, last) = *s;
         *s = (

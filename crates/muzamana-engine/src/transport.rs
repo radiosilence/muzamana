@@ -17,6 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
+use crate::pace::Socket;
 use crate::tls::Pinned;
 
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
@@ -220,6 +221,13 @@ impl Connector {
     /// Connects as [`Connector::connect`] does, also saying which route was
     /// taken: with a fallback, the one that worked.
     pub async fn connect_link(&self, addr: &PeerAddr) -> io::Result<(PeerStream, Link)> {
+        let (s, link, _) = self.connect_socket(addr).await?;
+        Ok((s, link))
+    }
+
+    /// Connects as [`Connector::connect_link`] does, also handing back the
+    /// TCP socket under the stream when there is one, to pace writes to it.
+    pub(crate) async fn connect_socket(&self, addr: &PeerAddr) -> io::Result<(PeerStream, Link, Option<Socket>)> {
         tokio::time::timeout(self.timeout, self.via(&self.route, addr))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("connecting to {addr} timed out")))?
@@ -227,14 +235,14 @@ impl Connector {
 
     /// Connects over `route`, TLS included, so a fallback also covers a path
     /// that lets TCP through but nothing after it.
-    async fn via(&self, route: &Route, addr: &PeerAddr) -> io::Result<(PeerStream, Link)> {
+    async fn via(&self, route: &Route, addr: &PeerAddr) -> io::Result<(PeerStream, Link, Option<Socket>)> {
         if let Route::Fallback { first, patience, then } = route {
             return match tokio::time::timeout(*patience, Box::pin(self.via(first, addr))).await {
                 Ok(Ok(s)) => Ok(s),
                 _ => Box::pin(self.via(then, addr)).await,
             };
         }
-        let raw = raw(route, addr).await?;
+        let (raw, socket) = raw(route, addr).await?;
         let via = match route {
             Route::Proxy(Proxy::Socks5 { .. }) => Via::Socks5,
             Route::Proxy(Proxy::Http { .. }) => Via::Http,
@@ -242,21 +250,22 @@ impl Connector {
             Route::Direct | Route::Fallback { .. } => Via::Direct,
         };
         match &self.tls {
-            None => Ok((raw, Link { via, tls: false })),
+            None => Ok((raw, Link { via, tls: false }, socket)),
             Some(cfg) => {
                 let s = tokio_rustls::TlsConnector::from(cfg.clone())
                     .connect(Pinned::server_name(), raw)
                     .await?;
-                Ok((Box::new(s) as PeerStream, Link { via, tls: true }))
+                Ok((Box::new(s) as PeerStream, Link { via, tls: true }, socket))
             }
         }
     }
 }
 
-fn raw<'a>(
-    route: &'a Route,
-    addr: &'a PeerAddr,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<PeerStream>> + Send + 'a>> {
+/// A connection over one route, with the TCP socket under it when there is
+/// one.
+type RawConnect<'a> = Pin<Box<dyn std::future::Future<Output = io::Result<(PeerStream, Option<Socket>)>> + Send + 'a>>;
+
+fn raw<'a>(route: &'a Route, addr: &'a PeerAddr) -> RawConnect<'a> {
     Box::pin(async move {
         match route {
             Route::Direct => {
@@ -265,20 +274,26 @@ fn raw<'a>(
                     PeerAddr::Host(h, p) => TcpStream::connect((h.as_str(), *p)).await?,
                 };
                 tune(&s);
-                Ok(Box::new(s) as PeerStream)
+                let socket = crate::pace::socket(&s);
+                Ok((Box::new(s) as PeerStream, socket))
             }
             Route::Proxy(Proxy::Socks5 { addr: proxy, auth }) => {
                 let mut s = TcpStream::connect(proxy.as_str()).await?;
                 tune(&s);
                 socks5_connect(&mut s, addr, auth.as_ref()).await?;
-                Ok(Box::new(s) as PeerStream)
+                let socket = crate::pace::socket(&s);
+                Ok((Box::new(s) as PeerStream, socket))
             }
             Route::Proxy(Proxy::Http { addr: proxy, auth }) => {
                 let s = TcpStream::connect(proxy.as_str()).await?;
                 tune(&s);
-                Ok(Box::new(http_connect(s, addr, auth.as_ref()).await?) as PeerStream)
+                let socket = crate::pace::socket(&s);
+                Ok((
+                    Box::new(http_connect(s, addr, auth.as_ref()).await?) as PeerStream,
+                    socket,
+                ))
             }
-            Route::Command(argv) => Ok(Box::new(command_stream(argv, addr)?) as PeerStream),
+            Route::Command(argv) => Ok((Box::new(command_stream(argv, addr)?) as PeerStream, None)),
             Route::Fallback { .. } => Err(io::Error::other("a fallback route is taken by Connector::via")),
         }
     })
@@ -446,6 +461,18 @@ impl AsyncRead for ChildStream {
 impl AsyncWrite for ChildStream {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.stdin).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stdin).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stdin.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

@@ -177,6 +177,15 @@ pub struct DirEntry {
 pub trait ReadAt: Send + Sync {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
 
+    /// Fills `buf` from `offset` only if that needs no wait for the disk,
+    /// and says whether it did. On false nothing in `buf` is of use, and the
+    /// read is left to [`ReadAt::read_exact_at`] on a thread that may block,
+    /// which also reports any error.
+    fn read_cached_at(&self, buf: &mut [u8], offset: u64) -> bool {
+        let _ = (buf, offset);
+        false
+    }
+
     fn read_exact_at(&self, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
         while !buf.is_empty() {
             match self.read_at(buf, offset) {
@@ -196,6 +205,16 @@ pub trait ReadAt: Send + Sync {
 /// A file open for positioned reads and writes.
 pub trait WriteAt: ReadAt {
     fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()>;
+    /// Writes `bufs` one after another from `offset`: in one call where the
+    /// system has one, so they need not be copied together first.
+    fn write_all_vectored_at(&self, bufs: &[&[u8]], offset: u64) -> io::Result<()> {
+        let mut offset = offset;
+        for b in bufs {
+            self.write_all_at(b, offset)?;
+            offset += b.len() as u64;
+        }
+        Ok(())
+    }
     fn set_len(&self, len: u64) -> io::Result<()>;
     fn sync_all(&self) -> io::Result<()>;
 }
@@ -371,17 +390,21 @@ impl<H: ?Sized> HandleCache<H> {
         }
     }
 
+    /// The handle for `key` if it is open already.
+    pub fn get(&self, key: usize) -> Option<Arc<H>> {
+        let mut g = self.entries.lock().unwrap();
+        let i = g.iter().position(|(k, _)| *k == key)?;
+        let e = g.remove(i);
+        let h = e.1.clone();
+        g.push(e);
+        Some(h)
+    }
+
     /// The handle for `key`, opening it with `open` on a miss. The most
     /// recently used handles are kept.
     pub fn get_or_open(&self, key: usize, open: impl FnOnce() -> io::Result<Arc<H>>) -> io::Result<Arc<H>> {
-        {
-            let mut g = self.entries.lock().unwrap();
-            if let Some(i) = g.iter().position(|(k, _)| *k == key) {
-                let e = g.remove(i);
-                let h = e.1.clone();
-                g.push(e);
-                return Ok(h);
-            }
+        if let Some(h) = self.get(key) {
+            return Ok(h);
         }
         let h = open()?;
         let mut g = self.entries.lock().unwrap();

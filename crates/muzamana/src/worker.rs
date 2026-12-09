@@ -24,7 +24,12 @@ use crate::recv::{self, Receiving};
 use crate::send::{self, Prepared, Sending};
 
 pub struct Worker {
-    identity: Identity,
+    /// The TLS certificate. It is made on a blocking thread from the start,
+    /// since the first use of AWS-LC's random number generator takes tens
+    /// of milliseconds and nothing needs the certificate until the ends
+    /// exchange fingerprints.
+    identity: tokio::sync::OnceCell<Identity>,
+    making: std::sync::Mutex<Option<tokio::task::JoinHandle<anyhow::Result<Identity>>>>,
     events: mpsc::UnboundedSender<Event>,
     state: Mutex<State>,
     /// The source `watch` watches. Kept through `stop`, which ends a copy
@@ -94,23 +99,42 @@ fn parse_fingerprint(hex: &str) -> anyhow::Result<[u8; 32]> {
     bytes.try_into().ok().context("bad TLS fingerprint length")
 }
 
+fn make_identity() -> anyhow::Result<Identity> {
+    Identity::generate().context("making a TLS certificate")
+}
+
 fn threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(4, 16)
 }
 
 impl Worker {
-    pub fn new(events: mpsc::UnboundedSender<Event>) -> anyhow::Result<Worker> {
-        Ok(Worker {
-            identity: Identity::generate().context("making a TLS certificate")?,
+    pub fn new(events: mpsc::UnboundedSender<Event>) -> Worker {
+        Worker {
+            identity: tokio::sync::OnceCell::new(),
+            making: std::sync::Mutex::new(Some(tokio::task::spawn_blocking(make_identity))),
             events,
             state: Mutex::new(State::default()),
             watching: std::sync::Mutex::new(None),
-        })
+        }
     }
 
-    fn pinned(&self, peer: Option<&str>) -> anyhow::Result<Option<Pinned>> {
-        peer.map(|fp| Ok(Pinned::new(&self.identity, parse_fingerprint(fp)?)?))
-            .transpose()
+    async fn identity(&self) -> anyhow::Result<&Identity> {
+        self.identity
+            .get_or_try_init(|| async {
+                let making = self.making.lock().unwrap().take();
+                match making {
+                    Some(job) => job.await?,
+                    None => tokio::task::spawn_blocking(make_identity).await?,
+                }
+            })
+            .await
+    }
+
+    async fn pinned(&self, peer: Option<&str>) -> anyhow::Result<Option<Pinned>> {
+        match peer {
+            Some(fp) => Ok(Some(Pinned::new(self.identity().await?, parse_fingerprint(fp)?)?)),
+            None => Ok(None),
+        }
     }
 
     pub async fn handle(&self, req: Request) -> anyhow::Result<Value> {
@@ -118,7 +142,7 @@ impl Worker {
             Request::Hello => reply(HelloReply {
                 protocol: PROTOCOL.into(),
                 version: env!("CARGO_PKG_VERSION").into(),
-                fingerprint: muzamana_torrent::hex(&self.identity.fingerprint()),
+                fingerprint: muzamana_torrent::hex(&self.identity().await?.fingerprint()),
             }),
             Request::Stat { path, follow } => {
                 let path = expand(&path);
@@ -142,7 +166,7 @@ impl Worker {
                 limit,
                 peers,
             } => {
-                let pinned = self.pinned(tls.as_deref())?;
+                let pinned = self.pinned(tls.as_deref()).await?;
                 let mut st = self.state.lock().await;
                 // The last batch's listener is closed first: with a fixed
                 // port, this batch binds the same one.
@@ -168,7 +192,7 @@ impl Worker {
                 tls,
                 limit,
             } => {
-                let pinned = self.pinned(tls.as_deref())?;
+                let pinned = self.pinned(tls.as_deref()).await?;
                 let old = {
                     let mut st = self.state.lock().await;
                     st.stopped = false;
