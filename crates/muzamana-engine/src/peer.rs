@@ -27,12 +27,13 @@ use tokio_util::codec::{Encoder, FramedRead};
 
 use crate::bitfield::Bitfield;
 use crate::ext::{ExtHandshake, METADATA_PIECE, MetadataMsg, UT_METADATA};
+use crate::pace::{Pacer, Socket};
 use crate::picker::{BlockOutcome, ConnId};
 use crate::storage::Storage;
 use crate::torrent::{BUFFERED_KIB, Cmd, Event, PeerCounters, State, TorrentShared};
 use crate::transport::{Link, PeerAddr, PeerStream};
 use crate::window::Window;
-use crate::wire::{BLOCK, BlockRef, Codec, Handshake, Message, piece_header};
+use crate::wire::{BLOCK, BlockRef, Codec, Handshake, Message, PIECE_HEADER, piece_header};
 
 /// Requests we queue for one peer, and advertise as `reqq`.
 const MAX_QUEUED: usize = 2048;
@@ -207,11 +208,13 @@ struct Conn {
     scratch: Vec<BlockRef>,
 }
 
-/// Runs a connection until it closes. The handshake has been exchanged.
-/// Returns how it ended and the payload bytes it moved either way.
+/// Runs a connection until it closes. The handshake has been exchanged;
+/// `socket` is the TCP socket under `stream`, if there is one, to pace writes
+/// to. Returns how it ended and the payload bytes it moved either way.
 pub(crate) async fn run(
     t: Arc<TorrentShared>,
     stream: PeerStream,
+    socket: Option<Socket>,
     theirs: Handshake,
     addr: PeerAddr,
     link: Link,
@@ -237,6 +240,7 @@ pub(crate) async fn run(
             fast,
             t: t.clone(),
             counters: counters.clone(),
+            pacer: socket.and_then(Pacer::new),
         }
         .run(),
     );
@@ -322,6 +326,7 @@ struct Writer {
     fast: bool,
     t: Arc<TorrentShared>,
     counters: Arc<PeerCounters>,
+    pacer: Option<Pacer>,
 }
 
 impl Writer {
@@ -365,7 +370,7 @@ impl Writer {
                     }
                 }
             }
-            let heads: Vec<[u8; 13]> = send.iter().map(|&(_, _, b)| piece_header(b)).collect();
+            let heads: Vec<[u8; PIECE_HEADER]> = send.iter().map(|&(_, _, b)| piece_header(b)).collect();
             let block = |&(i, off, b): &(usize, usize, BlockRef)| &runs[i].data[off..off + b.len as usize];
             if vectored {
                 let mut slices = Vec::with_capacity(1 + 2 * send.len());
@@ -374,13 +379,19 @@ impl Writer {
                     slices.push(IoSlice::new(h));
                     slices.push(IoSlice::new(block(s)));
                 }
-                write_all_vectored(&mut self.wr, &mut slices).await?;
+                match &self.pacer {
+                    Some(p) => write_paced(&mut self.wr, p, &mut slices).await?,
+                    None => write_all_vectored(&mut self.wr, &mut slices).await?,
+                }
             } else {
                 for (h, s) in heads.iter().zip(&send) {
                     buf.extend_from_slice(h);
                     buf.extend_from_slice(block(s));
                 }
-                self.wr.write_all(&buf).await?;
+                match &self.pacer {
+                    Some(p) => write_paced(&mut self.wr, p, &mut [IoSlice::new(&buf)]).await?,
+                    None => self.wr.write_all(&buf).await?,
+                }
             }
             self.wr.flush().await?;
             let sent: u64 = send.iter().map(|&(_, _, b)| b.len as u64).sum();
@@ -390,6 +401,32 @@ impl Writer {
             runs.clear();
         }
     }
+}
+
+/// Writes `bufs` a part at a time, each no more than fits below the socket's
+/// writable threshold (see [`Pacer`]) and no less than one piece message.
+async fn write_paced(w: &mut (impl AsyncWrite + Unpin), pacer: &Pacer, mut bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
+    IoSlice::advance_slices(&mut bufs, 0);
+    while !bufs.is_empty() {
+        let mut room = pacer.room(PIECE_HEADER + BLOCK as usize).await?;
+        let n = {
+            let mut piece = Vec::with_capacity(bufs.len());
+            for b in bufs.iter() {
+                if room == 0 {
+                    break;
+                }
+                let take = b.len().min(room);
+                piece.push(IoSlice::new(&b[..take]));
+                room -= take;
+            }
+            w.write_vectored(&piece).await?
+        };
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        IoSlice::advance_slices(&mut bufs, n);
+    }
+    Ok(())
 }
 
 async fn write_all_vectored(w: &mut (impl AsyncWrite + Unpin), mut bufs: &mut [IoSlice<'_>]) -> io::Result<()> {

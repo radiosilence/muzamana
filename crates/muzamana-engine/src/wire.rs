@@ -112,10 +112,13 @@ pub enum Message {
 
 pub struct Codec;
 
+/// The length of a piece message ahead of its data.
+pub const PIECE_HEADER: usize = 13;
+
 /// A piece message carrying block `b`, up to its data: written ahead of the
 /// data, which can then go to the socket from where it was read.
-pub fn piece_header(b: BlockRef) -> [u8; 13] {
-    let mut h = [0u8; 13];
+pub fn piece_header(b: BlockRef) -> [u8; PIECE_HEADER] {
+    let mut h = [0u8; PIECE_HEADER];
     h[..4].copy_from_slice(&(9 + b.len).to_be_bytes());
     h[4] = 7;
     h[5..9].copy_from_slice(&b.piece.to_be_bytes());

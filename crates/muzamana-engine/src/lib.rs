@@ -11,6 +11,7 @@ pub mod dht;
 pub mod ext;
 mod limit;
 pub mod metadata;
+mod pace;
 mod peer;
 pub mod picker;
 mod session;

@@ -654,10 +654,10 @@ async fn dialer(t: Arc<TorrentShared>) {
             let t = t.clone();
             tokio::spawn(async move {
                 match crate::session::dial(&t, &addr).await {
-                    Ok((stream, theirs, link)) => {
+                    Ok((stream, socket, theirs, link)) => {
                         t.dial_done(&addr, true, None);
                         let since = Instant::now();
-                        let (r, moved) = crate::peer::run(t.clone(), stream, theirs, addr.clone(), link).await;
+                        let (r, moved) = crate::peer::run(t.clone(), stream, socket, theirs, addr.clone(), link).await;
                         let refused = matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists);
                         t.dial_closed(&addr, since.elapsed(), moved, refused);
                     }
