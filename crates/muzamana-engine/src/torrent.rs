@@ -12,10 +12,12 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::bitfield::Bitfield;
+use crate::metadata::{Early, Handoff};
+use crate::pace::Socket;
 use crate::picker::{ConnId, Order, Picker};
 use crate::session::SessionInner;
 use crate::storage::Storage;
-use crate::transport::{Link, PeerAddr, Via};
+use crate::transport::{Link, PeerAddr, PeerStream, Via};
 use crate::wire::{BLOCK, BlockRef, Handshake, MAX_BLOCK};
 
 /// What a torrent should do, given when it is added to a session.
@@ -46,6 +48,9 @@ pub struct TorrentSpec {
     /// Bytes asked for in each request, from [`BLOCK`] to [`MAX_BLOCK`].
     /// Other clients serve 16 KiB; mza serves up to `MAX_BLOCK`.
     pub block_size: u32,
+    /// Connections a metadata fetch opened for this torrent, taken over as
+    /// the first connections to their peers.
+    pub handoffs: Vec<Handoff>,
 }
 
 impl TorrentSpec {
@@ -64,6 +69,7 @@ impl TorrentSpec {
             events: None,
             limit: None,
             block_size: BLOCK,
+            handoffs: Vec::new(),
         }
     }
 }
@@ -318,6 +324,36 @@ impl Torrent {
             dial: Notify::new(),
             info,
         });
+        for h in spec.handoffs {
+            if h.theirs.info_hash != shared.hash {
+                continue;
+            }
+            // Counted as a connection to its address before the dialer
+            // first looks, so it is not dialled again.
+            let now = Instant::now();
+            shared
+                .state
+                .lock()
+                .unwrap()
+                .addrs
+                .entry(h.addr.clone())
+                .or_insert(AddrState {
+                    active: 0,
+                    failures: 0,
+                    next_attempt: now,
+                    pinned: false,
+                })
+                .active += 1;
+            tokio::spawn(connected(
+                shared.clone(),
+                h.addr,
+                h.stream,
+                h.socket,
+                h.theirs,
+                h.link,
+                Some(h.early),
+            ));
+        }
         tokio::spawn(dialer(shared.clone()));
         if !shared.info.private {
             tokio::spawn(choker(shared.clone()));
@@ -683,16 +719,30 @@ async fn dialer(t: Arc<TorrentShared>) {
                 match crate::session::dial(&t, &addr).await {
                     Ok((stream, socket, theirs, link)) => {
                         t.dial_done(&addr, true, None);
-                        let since = Instant::now();
-                        let (r, moved) = crate::peer::run(t.clone(), stream, socket, theirs, addr.clone(), link).await;
-                        let refused = matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists);
-                        t.dial_closed(&addr, since.elapsed(), moved, refused);
+                        connected(t, addr, stream, socket, theirs, link, None).await;
                     }
                     Err(e) => t.dial_done(&addr, false, Some(e.to_string())),
                 }
             });
         }
     }
+}
+
+/// Runs an outgoing connection to `addr`, counted in its address's state,
+/// until it closes.
+async fn connected(
+    t: Arc<TorrentShared>,
+    addr: PeerAddr,
+    stream: PeerStream,
+    socket: Option<Socket>,
+    theirs: Handshake,
+    link: Link,
+    handed: Option<Early>,
+) {
+    let since = Instant::now();
+    let (r, moved) = crate::peer::run(t.clone(), stream, socket, theirs, addr.clone(), link, handed).await;
+    let refused = matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists);
+    t.dial_closed(&addr, since.elapsed(), moved, refused);
 }
 
 /// Upload slots in a swarm: interested peers take turns.

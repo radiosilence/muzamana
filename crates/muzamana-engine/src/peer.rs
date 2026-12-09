@@ -27,6 +27,7 @@ use tokio_util::codec::{Encoder, FramedRead};
 
 use crate::bitfield::Bitfield;
 use crate::ext::{ExtHandshake, METADATA_PIECE, MetadataMsg, UT_METADATA};
+use crate::metadata::Early;
 use crate::pace::{Pacer, Socket};
 use crate::picker::{BlockOutcome, ConnId};
 use crate::storage::Storage;
@@ -269,7 +270,8 @@ struct Conn {
 
 /// Runs a connection until it closes. The handshake has been exchanged;
 /// `socket` is the TCP socket under `stream`, if there is one, to pace writes
-/// to. Returns how it ended and the payload bytes it moved either way.
+/// to. `handed` is what a metadata fetch left of a connection it handed
+/// over. Returns how it ended and the payload bytes it moved either way.
 pub(crate) async fn run(
     t: Arc<TorrentShared>,
     stream: PeerStream,
@@ -277,6 +279,7 @@ pub(crate) async fn run(
     theirs: Handshake,
     addr: PeerAddr,
     link: Link,
+    handed: Option<Early>,
 ) -> (io::Result<()>, u64) {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
     let Some((id, counters)) = t.register(addr.clone(), &theirs, link, cmd_tx) else {
@@ -284,6 +287,14 @@ pub(crate) async fn run(
     };
     let (rd, wr) = tokio::io::split(stream);
     let mut reader = FramedRead::with_capacity(rd, Codec, 256 * 1024);
+    let handed_over = handed.is_some();
+    let early = match handed {
+        Some(h) => {
+            reader.read_buffer_mut().extend_from_slice(&h.unread);
+            h.messages
+        }
+        None => Vec::new(),
+    };
     let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
     let (data_tx, data_rx) = mpsc::unbounded_channel();
     let pipeline = Arc::new(Pipeline::default());
@@ -337,7 +348,10 @@ pub(crate) async fn run(
     };
 
     let result = async {
-        c.greet(theirs.supports_extensions())?;
+        c.greet(theirs.supports_extensions(), handed_over)?;
+        for msg in early {
+            c.on_message(msg).await?;
+        }
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -510,16 +524,25 @@ impl Conn {
         self.ctrl.send(m).map_err(|_| closed())
     }
 
-    fn greet(&mut self, extensions: bool) -> io::Result<()> {
+    /// Opens the conversation. On a connection `handed` over by a metadata
+    /// fetch, which sent its own first message, pieces held are announced
+    /// one by one, since a bitfield may only come first.
+    fn greet(&mut self, extensions: bool, handed: bool) -> io::Result<()> {
         let have = self.t.state.lock().unwrap().picker.have().clone();
-        let msg = if self.fast && have.is_full() {
-            Message::HaveAll
-        } else if self.fast && have.count() == 0 {
-            Message::HaveNone
+        if handed {
+            for p in have.ones() {
+                self.send(Message::Have(p))?;
+            }
         } else {
-            Message::Bitfield(Bytes::copy_from_slice(have.as_bytes()))
-        };
-        self.send(msg)?;
+            let msg = if self.fast && have.is_full() {
+                Message::HaveAll
+            } else if self.fast && have.count() == 0 {
+                Message::HaveNone
+            } else {
+                Message::Bitfield(Bytes::copy_from_slice(have.as_bytes()))
+            };
+            self.send(msg)?;
+        }
         if extensions {
             let hs = ExtHandshake {
                 ut_metadata: Some(UT_METADATA),

@@ -1,0 +1,1 @@
+- **`get` keeps the connection its metadata came over.** For a magnet link, the connection that fetched the info dictionary becomes the first data connection to that peer rather than being closed and dialled again, so the data starts without another round of handshakes and on a TCP window that has already grown.

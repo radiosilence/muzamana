@@ -193,7 +193,7 @@ async fn incoming(s: &Arc<SessionInner>, tcp: tokio::net::TcpStream, remote: Soc
         via: Via::Incoming,
         tls: s.tls_server.is_some(),
     };
-    crate::peer::run(t, stream, socket, theirs, PeerAddr::Ip(remote), link)
+    crate::peer::run(t, stream, socket, theirs, PeerAddr::Ip(remote), link, None)
         .await
         .0
 }

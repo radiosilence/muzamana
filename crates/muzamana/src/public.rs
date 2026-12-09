@@ -522,8 +522,8 @@ pub async fn get(
     }
 
     let found = Arc::new(Mutex::new(Vec::new()));
-    let info = match wanted.info {
-        Some(i) => i,
+    let (info, handoff) = match wanted.info {
+        Some(i) => (i, None),
         None => {
             report(Report::Phase { phase: Phase::Metadata });
             let (tx, rx) = mpsc::unbounded_channel();
@@ -542,7 +542,8 @@ pub async fn get(
             if let Some(l) = lookup {
                 l.abort();
             }
-            Arc::new(fetched.context("no peer sent the torrent's metadata")?)
+            let (info, handoff) = fetched.context("no peer sent the torrent's metadata")?;
+            (Arc::new(info), Some(handoff))
         }
     };
     let files = destinations(&info)?;
@@ -596,6 +597,7 @@ pub async fn get(
         accept_incoming: listening,
         public: true,
         limit: opts.swarm.limit,
+        handoff,
     };
     let (receiving, _) = recv::receive_from(&opts.dest, info.clone(), files, swarm, events).await?;
     let torrent = receiving.torrent().clone();
