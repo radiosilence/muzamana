@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.1
+
+### Changed
+
+- **The receiver uses the piece hash cache.** Checking what a destination already holds (part files and old versions) looks each piece up in `~/.cache/mza/pieces` by the identity of the files it is read from, and stores pieces that verify, so `--checksum` over a mostly unchanged tree no longer reads all of it on every run.
+- **`get` keeps the connection its metadata came over.** For a magnet link, the connection that fetched the info dictionary becomes the first data connection to that peer rather than being closed and dialled again, so the data starts without another round of handshakes and on a TCP window that has already grown.
+- **A local source keeps its watcher when the link to the host is made again.** Under `--watch`, reconnecting to the destination reuses the running watcher instead of setting up a watch over the whole tree again.
+
+### Fixed
+
+- **A watched source directory that is removed and made again stays watched.** Under `--watch`, removing the source root counts as a change, and the directory is watched afresh once it exists again, so a build that empties its output with `rm -rf out && mkdir out` no longer leaves the watch idle.
+- **A watched file named through a symbolic link stays watched where the link leads.** When the directory holding the link is removed and made again under `--watch`, the file is watched again in its target's directory rather than in the link's.
+
+### Internal
+
+- **CLI tests end their host sessions within a minute.** The `mza()` helper sets `MZA_LINGER` to 60 seconds, so a session whose test killed its client no longer waits a day in a deleted directory.
+
 ## 0.4.0
 
 ### Changed
