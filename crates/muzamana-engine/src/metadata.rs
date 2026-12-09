@@ -19,9 +19,10 @@ use crate::wire::{Codec, Handshake, Message};
 
 /// How long one peer gets to hand over the whole dictionary.
 const PER_PEER: Duration = Duration::from_secs(30);
-/// Messages kept from a peer while fetching, for its connection's handoff.
-/// A peer has no reason to send more than a have per piece.
-const MAX_EARLY: usize = 1 << 20;
+/// Memory held for messages kept from a peer while fetching, for its
+/// connection's handoff: room for a bitfield of any torrent, or a have for
+/// each of some 200,000 pieces.
+const MAX_EARLY_BYTES: usize = 8 << 20;
 
 /// The connection the metadata came over, for the torrent to take as its
 /// first connection to that peer ([`crate::TorrentSpec::handoffs`]): the
@@ -116,6 +117,7 @@ async fn fetch_inner(
         .await?;
 
     let mut early = Vec::new();
+    let mut early_bytes = 0usize;
     let mut pieces: Vec<Option<Bytes>> = Vec::new();
     let mut size = 0usize;
     let mut missing = usize::MAX;
@@ -170,9 +172,29 @@ async fn fetch_inner(
                 Some(MetadataMsg::Reject(_)) => return Err(unsupported("peer refused to send the metadata")),
                 _ => {}
             },
-            Message::KeepAlive => {}
-            msg if early.len() < MAX_EARLY => early.push(msg),
-            _ => return Err(invalid("peer sent too many messages before the metadata")),
+            // Nothing was requested and the peer is choked, so blocks,
+            // requests and their cancels mean nothing to the torrent;
+            // neither do the messages it ignores.
+            Message::KeepAlive
+            | Message::Piece { .. }
+            | Message::Request(_)
+            | Message::Cancel(_)
+            | Message::Reject(_)
+            | Message::Suggest(_)
+            | Message::AllowedFast(_)
+            | Message::Port(_)
+            | Message::Unknown { .. } => {}
+            msg => {
+                early_bytes += std::mem::size_of::<Message>()
+                    + match &msg {
+                        Message::Bitfield(b) | Message::Extended { payload: b, .. } => b.len(),
+                        _ => 0,
+                    };
+                if early_bytes > MAX_EARLY_BYTES {
+                    return Err(invalid("peer sent too much before the metadata"));
+                }
+                early.push(msg);
+            }
         }
     }
     let mut raw = Vec::with_capacity(size);
