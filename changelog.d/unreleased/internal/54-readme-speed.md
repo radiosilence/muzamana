@@ -1,1 +1,1 @@
-- **The measured speed is remeasured for this release.** The loopback table in the README is rerun on the current code, and the comparison with 0.3.1 is removed.
+- **The measured speed is brought up to date.** The README gives the loopback measurement, rerun on the current code, as one sentence of CPU cost, and no longer compares with 0.3.1.

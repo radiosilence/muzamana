@@ -170,14 +170,7 @@ mza ls box:backup      # list a directory, here or on a host
 
 A copy moves its data at the rate of plain TCP, 1 GB in 9.2 s. It trails `scp` and `rsync` by its start and finish, about 0.7 s against their 0.6. All three wait half a second for the SSH login; a copy then also starts a host session, hashes the file (from the piece hash cache here, as on any copy after the first), returns 213 KB of piece hashes over SSH and opens its own connections.
 
-The same transfer over loopback on one host, where the CPU sets the rate (a six-core Intel Core i5-8500T, the receiver writing to tmpfs), seven runs of each interleaved:
-
-| Transfer | MB/s | Receiver CPU, s/GB | Sender CPU, s/GB |
-| --- | --- | --- | --- |
-| `nc` | 1261 | 0.79 | 0.52 |
-| `mza get` | 1266 | 2.64 | 0.60 |
-
-The receiver hashes pieces on several threads, so it keeps up with `nc` while using over three times its CPU, almost half of it SHA-1, which checking every piece requires.
+Over loopback on one host (a six-core Intel Core i5-8500T, the receiver writing to tmpfs), where the CPU sets the rate, `mza get` matches `nc` at about 1.26 GB/s. Its receiver spends 2.6 CPU seconds a gigabyte to `nc`'s 0.8, almost half of it on the SHA-1 that checking every piece requires, and its sender 0.6 to `nc`'s 0.5.
 
 The sender writes to a connection only while the kernel reports the socket writable, cut to whole segments, as programs built on `poll` such as ssh and nc do; that keeps a third of the send buffer free. An event loop that writes until the kernel refuses more fills all of it, and while BBR starts up on a fast path with some delay, its window is larger than the buffer: everything in the buffer is sent, and what the path cannot hold queues at its bottleneck until packets drop. On the path above, one connection that wrote until the buffer was full ran at 87 MB/s and retransmitted 15 to 26 MB of each gigabyte.
 
