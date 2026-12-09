@@ -1,0 +1,1 @@
+- **The receiver uses the piece hash cache.** Checking what a destination already holds (part files and old versions) looks each piece up in `~/.cache/mza/pieces` by the identity of the files it is read from, and stores pieces that verify, so `--checksum` over a mostly unchanged tree no longer reads all of it on every run.
