@@ -48,6 +48,9 @@ pub struct Watcher {
     root: PathBuf,
     /// For one file, its name.
     file: Option<std::ffi::OsString>,
+    /// For one file, its path as named, which may be a link to a file in
+    /// another directory.
+    named: Option<PathBuf>,
     mode: RecursiveMode,
     filter: Filter,
     /// The directory watched, as first found: when the path names another
@@ -97,6 +100,7 @@ impl Watcher {
                 RecursiveMode::NonRecursive,
             )
         };
+        let named = file.is_some().then(|| src.to_path_buf());
         let (tx, rx) = mpsc::unbounded_channel();
         let found = identity(&given);
         let (inner, notice) = start(&root, mode, &tx, forced)?;
@@ -107,6 +111,7 @@ impl Watcher {
             given,
             root,
             file,
+            named,
             mode,
             filter,
             found,
@@ -179,6 +184,13 @@ impl Watcher {
         let found = loop {
             if let (Some(id), Ok(root)) = (identity(&self.given), self.given.canonicalize()) {
                 self.root = root;
+                // A file named through a link is watched where it leads.
+                if let Some(target) = self.named.as_ref().and_then(|n| n.canonicalize().ok())
+                    && let (Some(parent), Some(name)) = (target.parent(), target.file_name())
+                {
+                    self.root = parent.to_path_buf();
+                    self.file = Some(name.to_owned());
+                }
                 break id;
             }
             tokio::time::sleep(REAPPEAR).await;
