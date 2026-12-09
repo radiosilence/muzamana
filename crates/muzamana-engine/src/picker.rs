@@ -40,6 +40,10 @@ enum Block {
 struct Partial {
     blocks: Vec<Block>,
     received: u32,
+    /// Bytes from the piece's start that travel: up to the end of the
+    /// standard block holding the last byte before its trailing padding.
+    /// A larger block stops there too, so no more padding travels in it.
+    end: u32,
     /// Leading blocks that hold data; the rest are all padding.
     payload_blocks: u32,
     writes_pending: u32,
@@ -64,6 +68,8 @@ pub struct Picker {
     partial: BTreeMap<u32, Partial>,
     availability: Vec<u16>,
     order: Order,
+    /// Bytes in each block but a piece's last.
+    block: u32,
     cursor: u32,
     /// Wanted pieces neither had nor in progress.
     unstarted: u32,
@@ -72,7 +78,8 @@ pub struct Picker {
 }
 
 impl Picker {
-    pub fn new(info: Arc<Info>, have: Bitfield, order: Order) -> Picker {
+    /// A picker for `info` that asks for blocks of `block` bytes.
+    pub fn new(info: Arc<Info>, have: Bitfield, order: Order, block: u32) -> Picker {
         let n = info.num_pieces();
         Picker {
             unstarted: n - have.count(),
@@ -83,6 +90,7 @@ impl Picker {
             have,
             partial: BTreeMap::new(),
             order,
+            block,
             cursor: 0,
         }
     }
@@ -120,22 +128,17 @@ impl Picker {
     /// Pieces in progress, with the bytes of each received so far.
     pub fn received(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
         self.partial.iter().map(|(&piece, p)| {
-            let bytes = (p.received as u64 * BLOCK as u64).min(self.info.piece_size(piece));
+            let bytes = (p.received as u64 * self.block as u64).min(self.info.piece_size(piece));
             (piece, bytes)
         })
     }
 
     fn blocks_in(&self, piece: u32) -> u32 {
-        (self.info.piece_size(piece) as u32).div_ceil(BLOCK)
+        (self.info.piece_size(piece) as u32).div_ceil(self.block)
     }
 
-    fn block_len(&self, piece: u32, idx: u32) -> u32 {
-        let size = self.info.piece_size(piece) as u32;
-        (size - idx * BLOCK).min(BLOCK)
-    }
-
-    /// Blocks before the piece's trailing padding, which never travels.
-    fn payload_blocks(&self, piece: u32) -> u32 {
+    /// Bytes of `piece` that travel: see [`Partial::end`].
+    fn travels(&self, piece: u32) -> u32 {
         let range = self.info.piece_range(piece);
         let mut payload_end = 0u64;
         for span in self.info.spans(range.start, range.end - range.start) {
@@ -143,7 +146,7 @@ impl Picker {
                 payload_end = span.buf_offset + span.len;
             }
         }
-        (payload_end as u32).div_ceil(BLOCK)
+        payload_end.next_multiple_of(BLOCK as u64).min(range.end - range.start) as u32
     }
 
     pub fn peer_has(&mut self, piece: u32) {
@@ -199,12 +202,13 @@ impl Picker {
             if !peer.get(piece) {
                 continue;
             }
-            take_free(piece, p, conn, now, max - (out.len() - start), out, &self.info);
+            take_free(piece, p, conn, now, max - (out.len() - start), out, self.block);
         }
 
         while !full(out) {
             let Some(piece) = self.next_new(peer) else { break };
-            let payload_blocks = self.payload_blocks(piece);
+            let end = self.travels(piece);
+            let payload_blocks = end.div_ceil(self.block);
             let n = self.blocks_in(piece);
             let mut blocks = vec![Block::Free; n as usize];
             for b in &mut blocks[payload_blocks as usize..] {
@@ -213,12 +217,13 @@ impl Picker {
             let mut p = Partial {
                 blocks,
                 received: n - payload_blocks,
+                end,
                 payload_blocks,
                 writes_pending: 0,
                 contributors: Vec::new(),
             };
             self.unstarted -= 1;
-            take_free(piece, &mut p, conn, now, max - (out.len() - start), out, &self.info);
+            take_free(piece, &mut p, conn, now, max - (out.len() - start), out, self.block);
             self.partial.insert(piece, p);
         }
 
@@ -259,7 +264,7 @@ impl Picker {
                 && let Block::Requested { second, .. } = &mut p.blocks[i as usize]
             {
                 *second = Some(conn);
-                out.push(block_ref(&self.info, piece, i));
+                out.push(block_ref(piece, i, self.block, p.end));
             }
         }
     }
@@ -303,19 +308,13 @@ impl Picker {
         if self.have.get(b.piece) {
             return BlockOutcome::Duplicate;
         }
-        let expected_len = if b.offset.is_multiple_of(BLOCK) && b.piece < self.info.num_pieces() {
-            let idx = b.offset / BLOCK;
-            (idx < self.blocks_in(b.piece)).then(|| self.block_len(b.piece, idx))
-        } else {
-            None
-        };
-        if expected_len != Some(b.len) {
-            return BlockOutcome::Unexpected;
-        }
         let Some(p) = self.partial.get_mut(&b.piece) else {
             return BlockOutcome::Unexpected;
         };
-        let idx = (b.offset / BLOCK) as usize;
+        if !b.offset.is_multiple_of(self.block) || b.offset >= p.end || b.len != (p.end - b.offset).min(self.block) {
+            return BlockOutcome::Unexpected;
+        }
+        let idx = (b.offset / self.block) as usize;
         let cancel = match p.blocks[idx] {
             Block::Received => return BlockOutcome::Duplicate,
             Block::Free => None,
@@ -346,7 +345,7 @@ impl Picker {
     pub fn write_failed(&mut self, b: BlockRef) {
         if let Some(p) = self.partial.get_mut(&b.piece) {
             p.writes_pending -= 1;
-            let idx = (b.offset / BLOCK) as usize;
+            let idx = (b.offset / self.block) as usize;
             if matches!(p.blocks[idx], Block::Received) {
                 p.blocks[idx] = Block::Free;
                 p.received -= 1;
@@ -380,7 +379,7 @@ impl Picker {
         let Some(p) = self.partial.get_mut(&b.piece) else {
             return;
         };
-        let Some(block) = p.blocks.get_mut((b.offset / BLOCK) as usize) else {
+        let Some(block) = p.blocks.get_mut((b.offset / self.block) as usize) else {
             return;
         };
         if let Block::Requested { first, second, at } = *block {
@@ -402,24 +401,17 @@ impl Picker {
     }
 }
 
-fn block_ref(info: &Info, piece: u32, idx: u32) -> BlockRef {
-    let size = info.piece_size(piece) as u32;
+/// Block `idx` of `piece`, of a piece whose first `end` bytes travel in
+/// blocks of `block` bytes.
+fn block_ref(piece: u32, idx: u32, block: u32, end: u32) -> BlockRef {
     BlockRef {
         piece,
-        offset: idx * BLOCK,
-        len: (size - idx * BLOCK).min(BLOCK),
+        offset: idx * block,
+        len: (end - idx * block).min(block),
     }
 }
 
-fn take_free(
-    piece: u32,
-    p: &mut Partial,
-    conn: ConnId,
-    now: Instant,
-    max: usize,
-    out: &mut Vec<BlockRef>,
-    info: &Info,
-) {
+fn take_free(piece: u32, p: &mut Partial, conn: ConnId, now: Instant, max: usize, out: &mut Vec<BlockRef>, block: u32) {
     let mut taken = 0;
     for (i, b) in p.blocks.iter_mut().enumerate() {
         if taken >= max {
@@ -431,7 +423,7 @@ fn take_free(
                 second: None,
                 at: now,
             };
-            out.push(block_ref(info, piece, i as u32));
+            out.push(block_ref(piece, i as u32, block, p.end));
             taken += 1;
         }
     }
@@ -442,6 +434,7 @@ mod tests {
     use muzamana_torrent::bencode::Value;
 
     use super::*;
+    use crate::wire::{BLOCK, MAX_BLOCK};
 
     fn info(len: u64, piece_length: u64) -> Arc<Info> {
         let n = len.div_ceil(piece_length) as usize;
@@ -459,7 +452,7 @@ mod tests {
     #[test]
     fn sequential_picks_in_order_and_completes() {
         let info = info(3 * 32768 + 100, 32768);
-        let mut p = Picker::new(info.clone(), Bitfield::new(4), Order::Sequential);
+        let mut p = Picker::new(info.clone(), Bitfield::new(4), Order::Sequential, BLOCK);
         let all = Bitfield::full(4);
         let now = Instant::now();
         let mut out = Vec::new();
@@ -507,7 +500,7 @@ mod tests {
     #[test]
     fn failed_pieces_start_over_and_blame_senders() {
         let info = info(32768, 32768);
-        let mut p = Picker::new(info, Bitfield::new(1), Order::Sequential);
+        let mut p = Picker::new(info, Bitfield::new(1), Order::Sequential, BLOCK);
         let all = Bitfield::full(1);
         let mut out = Vec::new();
         p.pick(7, &all, 10, Instant::now(), SECOND, &mut out);
@@ -525,7 +518,7 @@ mod tests {
     #[test]
     fn duplicates_only_in_endgame_or_when_stale() {
         let info = info(4 * BLOCK as u64, 2 * BLOCK as u64);
-        let mut p = Picker::new(info, Bitfield::new(2), Order::Sequential);
+        let mut p = Picker::new(info, Bitfield::new(2), Order::Sequential, BLOCK);
         let all = Bitfield::full(2);
         let t0 = Instant::now();
         let mut a = Vec::new();
@@ -551,7 +544,7 @@ mod tests {
     #[test]
     fn stale_requests_are_reissued() {
         let info = info(8 * BLOCK as u64, 2 * BLOCK as u64);
-        let mut p = Picker::new(info, Bitfield::new(4), Order::Sequential);
+        let mut p = Picker::new(info, Bitfield::new(4), Order::Sequential, BLOCK);
         let only0 = {
             let mut b = Bitfield::new(4);
             b.set(0);
@@ -571,7 +564,7 @@ mod tests {
     #[test]
     fn unwanted_pieces_are_skipped_and_do_not_block_completion() {
         let info = info(4 * BLOCK as u64, BLOCK as u64);
-        let mut p = Picker::new(info, Bitfield::new(4), Order::Sequential);
+        let mut p = Picker::new(info, Bitfield::new(4), Order::Sequential, BLOCK);
         let all = Bitfield::full(4);
         let mut a = Vec::new();
         p.pick(1, &all, 1, Instant::now(), SECOND, &mut a);
@@ -594,7 +587,7 @@ mod tests {
     #[test]
     fn releases_return_blocks() {
         let info = info(BLOCK as u64, BLOCK as u64);
-        let mut p = Picker::new(info, Bitfield::new(1), Order::RarestFirst);
+        let mut p = Picker::new(info, Bitfield::new(1), Order::RarestFirst, BLOCK);
         let all = Bitfield::full(1);
         let mut a = Vec::new();
         p.pick(1, &all, 1, Instant::now(), SECOND, &mut a);
@@ -603,5 +596,106 @@ mod tests {
         p.pick(2, &all, 1, Instant::now(), SECOND * 100, &mut b);
         assert_eq!(a, b);
         assert_eq!(p.on_block(2, BlockRef { len: 5, ..a[0] }), BlockOutcome::Unexpected);
+    }
+
+    #[test]
+    fn larger_blocks_divide_pieces_alike() {
+        const M: u32 = MAX_BLOCK;
+        let blocks = |p: &mut Picker, pieces: u32| {
+            let mut out = Vec::new();
+            p.pick(1, &Bitfield::full(pieces), 10, Instant::now(), SECOND, &mut out);
+            out
+        };
+        // Pieces of three blocks, the last piece two and a half.
+        let mut p = Picker::new(
+            info(11 * M as u64 / 2, 3 * M as u64),
+            Bitfield::new(2),
+            Order::Sequential,
+            M,
+        );
+        let out = blocks(&mut p, 2);
+        assert_eq!(
+            out.iter().map(|b| (b.piece, b.offset, b.len)).collect::<Vec<_>>(),
+            vec![
+                (0, 0, M),
+                (0, M, M),
+                (0, 2 * M, M),
+                (1, 0, M),
+                (1, M, M),
+                (1, 2 * M, M / 2)
+            ]
+        );
+        let standard = BlockRef {
+            piece: 0,
+            offset: 0,
+            len: BLOCK,
+        };
+        assert_eq!(p.on_block(1, standard), BlockOutcome::Unexpected);
+        for b in &out {
+            assert!(matches!(p.on_block(1, *b), BlockOutcome::Accepted { .. }));
+        }
+        assert_eq!(
+            p.received().collect::<Vec<_>>(),
+            vec![(0, 3 * M as u64), (1, 5 * M as u64 / 2)]
+        );
+
+        // A piece smaller than a block is one block.
+        let mut p = Picker::new(info(2 * M as u64, M as u64 / 2), Bitfield::new(4), Order::Sequential, M);
+        let out = blocks(&mut p, 4);
+        assert_eq!(out.len(), 4);
+        assert!(out.iter().all(|b| b.offset == 0 && b.len == M / 2));
+    }
+
+    /// A torrent of a 300 KiB file, padding to the end of its 512 KiB
+    /// piece, and a file of a piece.
+    fn padded() -> Arc<Info> {
+        let file = |path: &str, length: u64, attr: &str| {
+            Value::dict([
+                ("length", Value::Int(length as i64)),
+                ("path", Value::List(vec![Value::bytes(path)])),
+                ("attr", Value::bytes(attr)),
+            ])
+        };
+        let files = vec![
+            file("a", 300 << 10, ""),
+            file("pad", 212 << 10, "p"),
+            file("b", 512 << 10, ""),
+        ];
+        let v = Value::dict([
+            ("name", Value::bytes("t")),
+            ("piece length", Value::Int(512 << 10)),
+            ("pieces", Value::Bytes(vec![0; 2 * 20])),
+            ("files", Value::List(files)),
+        ]);
+        Arc::new(Info::from_bytes(&v.encode()).unwrap())
+    }
+
+    #[test]
+    fn padding_stays_behind_in_larger_blocks() {
+        let mut p = Picker::new(padded(), Bitfield::new(2), Order::Sequential, MAX_BLOCK);
+        let mut out = Vec::new();
+        p.pick(1, &Bitfield::full(2), 10, Instant::now(), SECOND, &mut out);
+        // The first file ends at 300 KiB, so its last block stops at 304 KiB,
+        // where a standard block would, and the padding after is not asked for.
+        assert_eq!(
+            out.iter()
+                .map(|b| (b.piece, b.offset >> 10, b.len >> 10))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 0, 128),
+                (0, 128, 128),
+                (0, 256, 48),
+                (1, 0, 128),
+                (1, 128, 128),
+                (1, 256, 128),
+                (1, 384, 128)
+            ]
+        );
+        let whole = BlockRef {
+            len: MAX_BLOCK,
+            ..out[2]
+        };
+        assert_eq!(p.on_block(1, whole), BlockOutcome::Unexpected);
+        assert!(matches!(p.on_block(1, out[2]), BlockOutcome::Accepted { .. }));
     }
 }

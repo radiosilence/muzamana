@@ -15,7 +15,7 @@ use crate::picker::{ConnId, Order, Picker};
 use crate::session::SessionInner;
 use crate::storage::{Storage, hash_piece};
 use crate::transport::{Link, PeerAddr, Via};
-use crate::wire::{BlockRef, Handshake};
+use crate::wire::{BLOCK, BlockRef, Handshake, MAX_BLOCK};
 
 /// What a torrent should do, given when it is added to a session.
 pub struct TorrentSpec {
@@ -42,6 +42,9 @@ pub struct TorrentSpec {
     pub events: Option<mpsc::UnboundedSender<Event>>,
     /// Holds the data sent and received, together, to a rate.
     pub limit: Option<Arc<crate::RateLimit>>,
+    /// Bytes asked for in each request, from [`BLOCK`] to [`MAX_BLOCK`].
+    /// Other clients serve 16 KiB; mza serves up to `MAX_BLOCK`.
+    pub block_size: u32,
 }
 
 impl TorrentSpec {
@@ -59,6 +62,7 @@ impl TorrentSpec {
             stall_timeout: Duration::from_secs(30),
             events: None,
             limit: None,
+            block_size: BLOCK,
         }
     }
 }
@@ -218,6 +222,8 @@ pub(crate) struct TorrentShared {
     pub accept_incoming: bool,
     pub stall_timeout: Duration,
     pub limit: Option<Arc<crate::RateLimit>>,
+    /// Bytes asked for in each request.
+    pub block: u32,
     pub state: Mutex<State>,
     events: Option<mpsc::UnboundedSender<Event>>,
     pub downloaded: AtomicU64,
@@ -255,7 +261,8 @@ pub struct Torrent(pub(crate) Arc<TorrentShared>);
 impl Torrent {
     pub(crate) fn start(session: Arc<SessionInner>, spec: TorrentSpec) -> Torrent {
         let info = spec.info;
-        let mut picker = Picker::new(info.clone(), spec.have, spec.order);
+        let block = spec.block_size.clamp(BLOCK, MAX_BLOCK);
+        let mut picker = Picker::new(info.clone(), spec.have, spec.order, block);
         for p in spec.unwanted {
             picker.unwant(p);
         }
@@ -272,6 +279,7 @@ impl Torrent {
             accept_incoming: spec.accept_incoming,
             stall_timeout: spec.stall_timeout,
             limit: spec.limit,
+            block,
             state: Mutex::new(State {
                 picker,
                 peers: HashMap::new(),

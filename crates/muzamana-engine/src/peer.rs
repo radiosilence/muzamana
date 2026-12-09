@@ -25,7 +25,7 @@ use crate::picker::{BlockOutcome, ConnId};
 use crate::torrent::{Cmd, Event, PeerCounters, State, TorrentShared};
 use crate::transport::{Link, PeerAddr, PeerStream};
 use crate::window::Window;
-use crate::wire::{BLOCK, BlockRef, Codec, Handshake, Message};
+use crate::wire::{BlockRef, Codec, Handshake, MAX_BLOCK, Message};
 
 /// Requests we queue for one peer, and advertise as `reqq`.
 const MAX_QUEUED: usize = 2048;
@@ -34,18 +34,19 @@ const UPLOADS_IN_FLIGHT: usize = 16;
 /// Piece messages waiting for the socket. Small, so a cancel or a choke
 /// still reaches most requests before their data is sent.
 const DATA_QUEUE: usize = 4;
-/// Largest block we serve. Peers ask for 16 KiB; some ask for more.
-const MAX_BLOCK: u32 = 128 * 1024;
 /// Seconds of the smoothed rate to keep requested. Once the rate is known
 /// this fills paths of tens of milliseconds; the measured window (see
 /// [`Window`]) raises the queue above it at the start of a connection, where
 /// the rate is not yet known, and on round trips too long for it.
 const QUEUE_SECONDS: f64 = 3.0;
-/// The fewest requests kept by the rate-based sizing, and all it keeps
-/// before a rate is known.
-const INITIAL_QUEUE: usize = 64;
-/// Requests the measured window keeps beyond its rate × round trip.
-const MIN_QUEUE: usize = 16;
+/// The fewest bytes of requests kept by the rate-based sizing, and all it
+/// keeps before a rate is known.
+const INITIAL_QUEUE: u64 = 1 << 20;
+/// Bytes of requests the measured window keeps beyond its rate × round trip.
+const MIN_QUEUE: u64 = 256 * 1024;
+/// Bytes of requests that must be due before any are sent, so that they go
+/// out in batches.
+const REQUEST_BATCH: u64 = 128 * 1024;
 /// Round trips shorter than this are not real: a reply that crossed a
 /// fresh request for the same block.
 const MIN_LATENCY: Duration = Duration::from_micros(100);
@@ -658,13 +659,10 @@ impl Conn {
     /// the peer said it queues.
     fn queue_target(&self, now: Instant) -> usize {
         let peer_max = self.peer_ext.reqq.map_or(250, |r| r as usize).clamp(1, MAX_QUEUED);
-        let block = BLOCK as u64;
-        let fixed = ((self.rate_down * QUEUE_SECONDS / BLOCK as f64) as usize).max(INITIAL_QUEUE);
-        let measured = self
-            .window
-            .target(now, MIN_QUEUE as u64 * block, peer_max as u64 * block)
-            / block;
-        fixed.max(measured as usize).min(peer_max)
+        let block = self.t.block as u64;
+        let fixed = ((self.rate_down * QUEUE_SECONDS) as u64).max(INITIAL_QUEUE);
+        let measured = self.window.target(now, MIN_QUEUE, peer_max as u64 * block);
+        ((fixed.max(measured) / block) as usize).min(peer_max)
     }
 
     fn fill_requests(&mut self) -> io::Result<()> {
@@ -677,7 +675,7 @@ impl Conn {
         }
         self.paused_until = None;
         let want = self.queue_target(now).saturating_sub(self.outstanding.len());
-        if want < 8 && !self.outstanding.is_empty() {
+        if (want as u64 * self.t.block as u64) < REQUEST_BATCH && !self.outstanding.is_empty() {
             return Ok(());
         }
         let mut picked = std::mem::take(&mut self.scratch);

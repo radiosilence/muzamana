@@ -14,6 +14,11 @@ pub const HANDSHAKE_LEN: usize = 68;
 /// Standard block size. Peers may refuse requests for more.
 pub const BLOCK: u32 = 16 * 1024;
 
+/// Largest block mza serves, and asks another mza for: each block is a
+/// request, a disk read and a disk write, and at 16 KiB their overhead is
+/// most of a fast transfer's CPU time.
+pub const MAX_BLOCK: u32 = 128 * 1024;
+
 /// Largest frame accepted. A piece message carries one block, and a bitfield
 /// for a million pieces is 128 KiB, so this leaves room for both.
 const MAX_FRAME: usize = 2 << 20;
