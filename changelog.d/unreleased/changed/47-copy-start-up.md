@@ -1,1 +1,1 @@
-- **Copies start sooner.** The host's address is looked up in SSH's configuration while the connection to it opens, not after the files are hashed.
+- **Copies start sooner.** The host's address is looked up in SSH's configuration while the connection to it opens, not after the files are hashed, and each end makes its TLS certificate while the ends exchange their first requests rather than before answering them.

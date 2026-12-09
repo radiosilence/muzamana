@@ -623,7 +623,7 @@ async fn open(
         }
     });
     match loc {
-        Location::Local(_) => Ok(Endpoint::Local(Worker::new(tx)?)),
+        Location::Local(_) => Ok(Endpoint::Local(Box::new(Worker::new(tx)))),
         Location::Remote { host, .. } => {
             let mut ssh = Ssh::new(&opts.rsh, host, opts.remote_mza.clone());
             ssh.keep = opts.keep_remote;

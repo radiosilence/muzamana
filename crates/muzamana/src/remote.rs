@@ -696,7 +696,7 @@ impl Remote {
 
 /// One side of a transfer, here or over SSH, answering the same requests.
 pub enum Endpoint {
-    Local(Worker),
+    Local(Box<Worker>),
     Remote(Remote),
 }
 
