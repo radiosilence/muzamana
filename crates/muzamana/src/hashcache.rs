@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -21,9 +22,27 @@ const RECORD: usize = 32 + 20;
 /// Past this size the file is rewritten with its newer half.
 const MAX_BYTES: u64 = 16 << 20;
 
+/// Keys are SHA-256 digests and so already evenly spread: their first eight
+/// bytes serve as the table's hash. Hashing them again took most of the time
+/// spent loading a full cache, which every batch waits for.
+#[derive(Default)]
+struct DigestHasher(u64);
+
+impl Hasher for DigestHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some(b) = bytes.first_chunk::<8>() {
+            self.0 ^= u64::from_le_bytes(*b);
+        }
+    }
+}
+
 pub struct HashCache {
     path: PathBuf,
-    known: HashMap<[u8; 32], [u8; 20]>,
+    known: HashMap<[u8; 32], [u8; 20], BuildHasherDefault<DigestHasher>>,
     new: Mutex<Vec<([u8; 32], [u8; 20])>>,
 }
 
@@ -50,7 +69,7 @@ impl HashCache {
     }
 
     pub fn at(path: PathBuf) -> HashCache {
-        let mut known = HashMap::new();
+        let mut known = HashMap::default();
         if let Ok(bytes) = fs::read(&path) {
             let current = bytes.strip_prefix(MAGIC);
             let body = current.or_else(|| bytes.strip_prefix(LEECH_MAGIC)).unwrap_or_default();
@@ -70,6 +89,7 @@ impl HashCache {
                     let _ = fs::rename(&tmp, &path);
                 }
             }
+            known.reserve(records.len());
             for r in records {
                 known.insert(r[..32].try_into().unwrap(), r[32..].try_into().unwrap());
             }
