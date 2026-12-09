@@ -422,6 +422,9 @@ pub struct Link {
     key: String,
     /// What `--watch` watches: the source's path and what is left out.
     watch: Option<(String, FilterSpec)>,
+    /// The host's address as SSH's configuration gives it, looked up while
+    /// the ends start rather than when the transfer needs it.
+    hostname: Option<String>,
     /// The request waiting for the next change, kept between waits: a
     /// reconnection does not end it, and it is sent again by itself.
     asked: Option<std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Changes>> + Send>>>,
@@ -431,9 +434,18 @@ impl Link {
     /// Opens both ends.
     async fn connect(src: &Location, dst: &Location, opts: &Options, report: &Reporter) -> anyhow::Result<Link> {
         let (events, rx) = mpsc::unbounded_channel();
-        let (s, d) = tokio::try_join!(
+        let hostname = async {
+            anyhow::Ok(match src.host().or(dst.host()) {
+                Some(host) if opts.connect.is_none() => {
+                    Some(Ssh::new(&opts.rsh, host, opts.remote_mza.clone()).hostname().await)
+                }
+                _ => None,
+            })
+        };
+        let (s, d, hostname) = tokio::try_join!(
             open(src, Side::Src, opts, &events, report),
-            open(dst, Side::Dst, opts, &events, report)
+            open(dst, Side::Dst, opts, &events, report),
+            hostname
         )?;
         Ok(Link {
             // A reconnection to the destination leaves nothing unknown
@@ -452,6 +464,7 @@ impl Link {
                     },
                 )
             }),
+            hostname,
             asked: None,
         })
     }
@@ -897,6 +910,7 @@ async fn once(
         dst,
         s: &link.s,
         d: &link.d,
+        hostname: link.hostname.as_deref(),
         opts,
         report,
         live: &live,
@@ -982,6 +996,7 @@ struct Copy<'a> {
     dst: &'a Location,
     s: &'a Endpoint,
     d: &'a Endpoint,
+    hostname: Option<&'a str>,
     opts: &'a Options,
     report: &'a Reporter,
     live: &'a Liveness,
@@ -1236,9 +1251,10 @@ impl Copy<'_> {
         if *tunnel {
             return Ok(through_ssh());
         }
-        let host = match &self.opts.connect {
-            Some(h) => h.clone(),
-            None => ssh.hostname().await,
+        let host = match (&self.opts.connect, self.hostname) {
+            (Some(h), _) => h.clone(),
+            (None, Some(h)) => h.to_string(),
+            (None, None) => ssh.hostname().await,
         };
         let addr = if host.contains(':') {
             format!("[{host}]:{port}")

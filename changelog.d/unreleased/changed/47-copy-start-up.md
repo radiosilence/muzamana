@@ -1,0 +1,1 @@
+- **Copies start sooner.** The host's address is looked up in SSH's configuration while the connection to it opens, not after the files are hashed.
