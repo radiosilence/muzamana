@@ -9,4 +9,4 @@ mod sha1;
 
 pub use info::{Attr, FileEntry, Info, InfoHash, Span, hex, is_safe_component};
 pub use magnet::Magnet;
-pub use sha1::sha1;
+pub use sha1::{Sha1, sha1};

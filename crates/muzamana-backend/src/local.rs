@@ -130,6 +130,45 @@ impl WriteAt for LocalFile {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn write_all_vectored_at(&self, bufs: &[&[u8]], offset: u64) -> io::Result<()> {
+        use std::io::IoSlice;
+        use std::os::fd::AsRawFd;
+        // Linux's UIO_MAXIOV: the most buffers one call takes.
+        const MAX_IOV: usize = 1024;
+        let mut slices: Vec<IoSlice> = bufs.iter().map(|b| IoSlice::new(b)).collect();
+        let mut rest = &mut slices[..];
+        IoSlice::advance_slices(&mut rest, 0);
+        let mut offset = offset;
+        while !rest.is_empty() {
+            let count = rest.len().min(MAX_IOV);
+            // SAFETY: IoSlice is ABI-compatible with iovec, and each borrows
+            // a buffer that outlives the call.
+            let n = unsafe {
+                libc::pwritev(
+                    self.0.as_raw_fd(),
+                    rest.as_ptr().cast(),
+                    count as libc::c_int,
+                    offset as libc::off_t,
+                )
+            };
+            match n {
+                -1 => {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+                0 => return Err(io::ErrorKind::WriteZero.into()),
+                n => {
+                    IoSlice::advance_slices(&mut rest, n as usize);
+                    offset += n as u64;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn set_len(&self, len: u64) -> io::Result<()> {
         self.0.set_len(len)
     }

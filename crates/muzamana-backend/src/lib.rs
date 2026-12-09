@@ -196,6 +196,16 @@ pub trait ReadAt: Send + Sync {
 /// A file open for positioned reads and writes.
 pub trait WriteAt: ReadAt {
     fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()>;
+    /// Writes `bufs` one after another from `offset`: in one call where the
+    /// system has one, so they need not be copied together first.
+    fn write_all_vectored_at(&self, bufs: &[&[u8]], offset: u64) -> io::Result<()> {
+        let mut offset = offset;
+        for b in bufs {
+            self.write_all_at(b, offset)?;
+            offset += b.len() as u64;
+        }
+        Ok(())
+    }
     fn set_len(&self, len: u64) -> io::Result<()>;
     fn sync_all(&self) -> io::Result<()>;
 }

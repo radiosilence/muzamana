@@ -241,6 +241,8 @@ pub(crate) struct TorrentShared {
 
 /// Disk reads in flight per torrent.
 const DISK_OPS: usize = 64;
+/// Hashed in place of a piece's trailing padding.
+static ZEROS: [u8; 16 * 1024] = [0; 16 * 1024];
 /// KiB of received pieces held per torrent until they are written.
 pub(crate) const BUFFERED_KIB: u32 = 64 * 1024;
 /// Reconnect delay after a connection to a known address ends.
@@ -522,16 +524,22 @@ impl TorrentShared {
             let (storage, info) = (t.storage.clone(), t.info.clone());
             let result = tokio::task::spawn_blocking(move || {
                 let range = info.piece_range(piece);
-                let mut buf = Vec::with_capacity((range.end - range.start) as usize);
+                let mut h = muzamana_torrent::Sha1::new();
+                let mut left = range.end - range.start;
                 for b in &blocks {
-                    buf.extend_from_slice(b);
+                    h.update(b);
+                    left -= b.len() as u64;
                 }
                 // Trailing padding never travels and reads as zeros.
-                buf.resize((range.end - range.start) as usize, 0);
-                if muzamana_torrent::sha1(&buf) != info.pieces[piece as usize] {
+                while left > 0 {
+                    let n = left.min(ZEROS.len() as u64);
+                    h.update(&ZEROS[..n as usize]);
+                    left -= n;
+                }
+                if h.finish() != info.pieces[piece as usize] {
                     return Ok(false);
                 }
-                storage.write(range.start, &buf).map(|()| true)
+                storage.write_blocks(range.start, &blocks).map(|()| true)
             })
             .await
             .unwrap_or_else(|e| Err(std::io::Error::other(e)));
