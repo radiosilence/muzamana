@@ -1,0 +1,1 @@
+- **Pull requests run the checks on Linux and build nothing.** The macOS tests run on main, and every push to main builds every platform, so a broken one shows before a release.
