@@ -8,9 +8,9 @@ name: CI
 # passed: binaries for Linux (static, musl) and macOS on both architectures,
 # attached to a GitHub release, which is what `mise use github:…` and mza's
 # own install on a host fetch. Windows is built too, but its failure never
-# holds anything up. A release pull request builds them all without
-# publishing, and a manual run releases whatever version is not out yet,
-# which is how a failed release is retried.
+# holds anything up. A manual run releases whatever version is not out yet,
+# which is how a failed release is retried. A pull request, a release's
+# included, runs the checks on Linux and builds nothing.
 on:
   push:
     branches: [main]
@@ -57,8 +57,9 @@ jobs:
       - run: mise run changelog --lint
 
   # Clippy and the tests share one target directory and cache. The tests run
-  # however clippy went, so one push reports every failure. macOS runs too:
-  # the local backend leans on Unix file APIs whose details differ there.
+  # however clippy went, so one push reports every failure. Main runs macOS
+  # too, since the local backend leans on Unix file APIs whose details differ
+  # there; a pull request never takes a macOS runner.
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -66,7 +67,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest","macos-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -88,7 +89,6 @@ jobs:
     outputs:
       version: ${{ steps.decide.outputs.version }}
       release: ${{ steps.decide.outputs.release }}
-      build: ${{ steps.decide.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -99,24 +99,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
-          HEAD_REF: ${{ github.head_ref }}
         run: |
           version_of() { sed -n 's/^version = "\(.*\)"/\1/p' | head -1; }
           version=$(version_of < Cargo.toml)
           bumped=false
           [ "$(git show HEAD^1:Cargo.toml 2>/dev/null | version_of)" = "$version" ] || bumped=true
-          release=false build=false
+          release=false
           case "$EVENT" in
-            pull_request)
-              case "$HEAD_REF" in release-v*) build=true ;; esac
-              ;;
             push|workflow_dispatch)
               if [ "$REF" = refs/heads/main ] && { [ "$EVENT" = workflow_dispatch ] || [ "$bumped" = true ]; }; then
                 # Only a 404 means the version is not out; any other failure
                 # stops the run rather than guess.
                 if ! out=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" 2>&1); then
                   if grep -q 'HTTP 404' <<< "$out"; then
-                    release=true build=true
+                    release=true
                   else
                     echo "::error::cannot tell whether v$version is released: $out"
                     exit 1
@@ -125,12 +121,14 @@ jobs:
               fi
               ;;
           esac
-          printf 'version=%s\nrelease=%s\nbuild=%s\n' "$version" "$release" "$build" | tee -a "$GITHUB_OUTPUT"
+          printf 'version=%s\nrelease=%s\n' "$version" "$release" | tee -a "$GITHUB_OUTPUT"
 
+  # Every push to main builds every platform, so one that has broken shows
+  # before a release needs it; a pull request builds none.
   build:
     name: Build (${{ matrix.name }})
     needs: release
-    if: needs.release.outputs.build == 'true'
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     # Windows is a nice-to-have: a failure there shows, but blocks nothing.

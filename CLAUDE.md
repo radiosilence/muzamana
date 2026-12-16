@@ -26,4 +26,4 @@ mise run check   # fmt --check, clippy -D warnings, tests
 mise run fmt
 ```
 
-CI (`.github/workflows/ci.yml`) runs the same on Linux and macOS and ends in `Checks`, the only status a ruleset should require.
+CI (`.github/workflows/ci.yml`) runs the same on Linux, and on macOS too once on main, and ends in `Checks`, the only status a ruleset should require.
