@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "muzamana"
-version = "0.4.2"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "muzamana-backend"
-version = "0.4.2"
+version = "0.4.1"
 dependencies = [
  "libc",
  "serde",
@@ -902,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "muzamana-engine"
-version = "0.4.2"
+version = "0.4.1"
 dependencies = [
  "base64",
  "bytes",
@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "muzamana-torrent"
-version = "0.4.2"
+version = "0.4.1"
 dependencies = [
  "aws-lc-rs",
  "sha2",

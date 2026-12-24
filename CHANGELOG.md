@@ -1,17 +1,5 @@
 # Changelog
 
-## 0.4.2
-
-### Security
-
-- **Deeply nested bencode in a DHT packet is rejected.** `serde_bencode`, which the DHT client parses received packets with, moves to 0.2.5 and returns an error past 128 levels of nesting, where it used to recurse without a limit (RUSTSEC-2026-0715).
-
-### Internal
-
-- **Pull requests run the checks on Linux and build nothing.** The macOS tests run on main, and every push to main builds every platform, so a broken one shows before a release.
-- **Dependencies are updated.** Every crate moves to its newest compatible release that is at least three days old. `cargo audit` now runs on every push to `main`, and a release waits for it.
-- **Git hooks shared from repo-tools.** `hk.pkl` replaces `lefthook.yml` and amends the hooks every Rust repository uses, so a fix to them reaches this one without a pull request. Commits now set unstaged changes aside while formatting, and check staged workflows and scripts with actionlint and shellcheck. Run `mise run setup:hooks` to install them.
-
 ## 0.4.1
 
 ### Changed
