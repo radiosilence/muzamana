@@ -1,1 +1,1 @@
-- **Nested bencode in a DHT packet can no longer overflow the stack.** `serde_bencode`, which the DHT client parses received packets with, moves to 0.2.5 and returns an error past 128 levels of nesting (RUSTSEC-2026-0715).
+- **Deeply nested bencode in a DHT packet is rejected.** `serde_bencode`, which the DHT client parses received packets with, moves to 0.2.5 and returns an error past 128 levels of nesting, where it used to recurse without a limit (RUSTSEC-2026-0715).
