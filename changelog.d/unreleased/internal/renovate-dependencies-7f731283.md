@@ -1,0 +1,1 @@
+- **Cargo dependencies updated.** `libc`, `notify`, `rand`, `tokio`.
