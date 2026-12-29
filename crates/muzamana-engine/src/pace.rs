@@ -106,7 +106,7 @@ impl Pacer {
 #[cfg(any(target_os = "linux", test))]
 fn room(sndbuf: u32, queued: u32) -> Option<usize> {
     let free = sndbuf as i64 - queued as i64 - (queued >> 1) as i64;
-    (free >= 0).then(|| (free * 2 / 3) as usize)
+    (free >= 0).then_some((free * 2 / 3) as usize)
 }
 
 /// `n` cut down to whole segments of `mss` bytes, where it holds one.
