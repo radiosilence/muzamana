@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use muzamana_torrent::Info;
-use rand::Rng;
+use rand::RngExt;
 
 use crate::bitfield::Bitfield;
 use crate::wire::{BLOCK, BlockRef};
