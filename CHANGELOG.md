@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.3
+
+### Internal
+
+- **Cargo dependencies updated.** `libc`, `notify`, `rand`, `tokio`.
+
 ## 0.4.2
 
 ### Security
