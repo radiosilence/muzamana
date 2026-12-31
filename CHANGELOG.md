@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.4
+
+### Internal
+
+- **Cargo dependencies updated.** `mimalloc`, `thiserror`.
+
 ## 0.4.3
 
 ### Internal
